@@ -1,0 +1,156 @@
+# Local preview. Package the Spring Boot apps with mvn package -DskipTests first.
+x-app: &app
+  restart: on-failure:5
+  environment: &app-env
+    NACOS_ADDR: nacos:8848
+    MYSQL_HOST: mysql
+    MYSQL_USER: root
+    MYSQL_PASSWORD: ${MYSQL_PASSWORD:-blog-local}
+    REDIS_HOST: redis
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_USER: blog
+    RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-blog-local}
+    ES_HOST: http://elasticsearch:9200
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_PUBLIC_URL: /blog-media
+    MINIO_ACCESS_KEY: blog
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-blog-local}
+    JAVA_OPTS: -Xmx384m -XX:ActiveProcessorCount=2
+  depends_on:
+    mysql: {condition: service_healthy}
+    nacos: {condition: service_healthy}
+    redis: {condition: service_started}
+    rabbitmq: {condition: service_healthy}
+    minio: {condition: service_started}
+    elasticsearch: {condition: service_started}
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-blog-local}
+      MYSQL_ROOT_HOST: "%"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      retries: 40
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    environment:
+      RABBITMQ_DEFAULT_USER: blog
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-blog-local}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      retries: 20
+  nacos:
+    image: nacos/nacos-server:v2.3.2
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      JVM_XMS: 256m
+      JVM_XMX: 512m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8848/nacos/v1/console/health/readiness"]
+      interval: 5s
+      retries: 40
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.4
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+  minio:
+    image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+    entrypoint: ["/opt/bitnami/minio/bin/minio"]
+    command: server /bitnami/minio/data
+    environment:
+      MINIO_ROOT_USER: blog
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-blog-local}
+    networks:
+      default:
+        aliases: [minio.blog]
+    volumes:
+      - media-data:/bitnami/minio/data
+  user:
+    <<: *app
+    environment:
+      <<: *app-env
+      MYSQL_USERNAME: root
+      JWT_SECRET: ${JWT_SECRET:?请设置至少32位JWT_SECRET环境变量}
+    build:
+      context: ./user
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  article:
+    <<: *app
+    build:
+      context: ./article
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  comment:
+    <<: *app
+    build:
+      context: ./comment
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  search:
+    <<: *app
+    build:
+      context: ./search
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  notification:
+    <<: *app
+    build:
+      context: ./notification
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  media:
+    <<: *app
+    build:
+      context: ./media
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  admin:
+    <<: *app
+    build:
+      context: ./admin
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  interaction:
+    <<: *app
+    build:
+      context: ./interaction
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+  gateway:
+    <<: *app
+    environment:
+      <<: *app-env
+      JWT_SECRET: ${JWT_SECRET:?请设置至少32位JWT_SECRET环境变量}
+    build:
+      context: ./gateway
+      dockerfile: ../docker/dockerfiles/Dockerfile.service
+    networks:
+      default:
+        aliases: [gateway.blog]
+  portal:
+    build:
+      context: ./frontend/portal
+      dockerfile: ../../docker/dockerfiles/Dockerfile.portal
+    depends_on: [gateway, minio]
+    ports: ["127.0.0.1:5173:80"]
+  admin-ui:
+    build:
+      context: ./frontend/admin
+      dockerfile: ../../docker/dockerfiles/Dockerfile.admin
+    depends_on: [gateway, minio]
+    ports: ["127.0.0.1:5174:80"]
+volumes:
+  mysql-data:
+  redis-data:
+  media-data:
+  es-data:

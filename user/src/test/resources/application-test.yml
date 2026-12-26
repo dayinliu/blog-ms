@@ -1,0 +1,31 @@
+# 集成测试 profile：H2 内存库（MySQL 兼容模式），禁用 Nacos；Redis 不可达时代码自动降级
+spring:
+  datasource:
+    driver-class-name: org.h2.Driver
+    url: jdbc:h2:mem:userdb;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE;CASE_INSENSITIVE_IDENTIFIERS=TRUE
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+    service-registry:
+      auto-registration:
+        enabled: false
+
+feign:
+  client:
+    config:
+      default:
+        # 测试环境无下游服务实例：快速失败触发个人主页统计降级，避免拖慢用例
+        connectTimeout: 1000
+        readTimeout: 2000
+
+blog:
+  jwt:
+    secret: unit-test-only-k8x9P2mN4qR7vW1yZ3bC6fH0jL5tS8uD
+    ttl-minutes: 1440

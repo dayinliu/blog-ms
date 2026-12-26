@@ -1,0 +1,67 @@
+# search-service（契约 v1.0 第 7 节）：8104，Elasticsearch + RabbitMQ（消费 article.* 维护索引）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search
+  namespace: blog
+  labels:
+    app: search
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: search
+  template:
+    metadata:
+      labels:
+        app: search
+    spec:
+      containers:
+        - name: search
+          image: blog/search:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: blog-app-env
+            - secretRef:
+                name: blog-app-secret
+          env:
+            - name: JAVA_OPTS
+              value: "-Xmx512m"
+          ports:
+            - name: http
+              containerPort: 8104
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 40
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 12
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: search
+  namespace: blog
+spec:
+  type: ClusterIP
+  selector:
+    app: search
+  ports:
+    - name: http
+      port: 8104
+      targetPort: http

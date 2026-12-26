@@ -1,0 +1,67 @@
+# admin-service（契约 v1.0 第 7 节）：8107，BFF 聚合透传（无自有数据库，仅依赖 Nacos）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin
+  namespace: blog
+  labels:
+    app: admin
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: admin
+  template:
+    metadata:
+      labels:
+        app: admin
+    spec:
+      containers:
+        - name: admin
+          image: blog/admin:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: blog-app-env
+            - secretRef:
+                name: blog-app-secret
+          env:
+            - name: JAVA_OPTS
+              value: "-Xmx512m"
+          ports:
+            - name: http
+              containerPort: 8107
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 40
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 12
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: admin
+  namespace: blog
+spec:
+  type: ClusterIP
+  selector:
+    app: admin
+  ports:
+    - name: http
+      port: 8107
+      targetPort: http

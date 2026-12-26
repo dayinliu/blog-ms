@@ -1,0 +1,70 @@
+# comment-service（契约 v1.0 第 7 节）：8103，comment_db + RabbitMQ（comment.* 事件）。
+# 注意：comment-service 读取的库名环境变量键为 MYSQL_DATABASE（与其 application.yml 保持一致）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comment
+  namespace: blog
+  labels:
+    app: comment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: comment
+  template:
+    metadata:
+      labels:
+        app: comment
+    spec:
+      containers:
+        - name: comment
+          image: blog/comment:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: blog-app-env
+            - secretRef:
+                name: blog-app-secret
+          env:
+            - name: JAVA_OPTS
+              value: "-Xmx512m"
+            - name: MYSQL_DATABASE
+              value: "comment_db"
+          ports:
+            - name: http
+              containerPort: 8103
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 40
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 5
+            failureThreshold: 12
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comment
+  namespace: blog
+spec:
+  type: ClusterIP
+  selector:
+    app: comment
+  ports:
+    - name: http
+      port: 8103
+      targetPort: http

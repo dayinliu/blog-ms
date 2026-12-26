@@ -1,0 +1,77 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: gateway-service
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2000ms
+  cloud:
+    nacos:
+      server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+    gateway:
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowedOriginPatterns:
+              - "*"
+            allowedMethods:
+              - GET
+              - POST
+              - PUT
+              - DELETE
+              - OPTIONS
+            allowedHeaders: "*"
+            maxAge: 3600
+      routes:
+        - id: user-route
+          uri: lb://user-service
+          predicates:
+            - Path=/api/v1/user/**
+        - id: article-route
+          uri: lb://article-service
+          predicates:
+            - Path=/api/v1/article/**,/api/v1/category/**,/api/v1/tag/**
+        - id: comment-route
+          uri: lb://comment-service
+          predicates:
+            - Path=/api/v1/comment/**
+        - id: search-route
+          uri: lb://search-service
+          predicates:
+            - Path=/api/v1/search/**
+        - id: notification-route
+          uri: lb://notification-service
+          predicates:
+            - Path=/api/v1/notification/**
+        - id: media-route
+          uri: lb://media-service
+          predicates:
+            - Path=/api/v1/media/**
+        - id: admin-route
+          uri: lb://admin-service
+          predicates:
+            - Path=/api/v1/admin/**
+        - id: interaction-route
+          uri: lb://interaction-service
+          predicates:
+            - Path=/api/v1/interaction/**
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+blog:
+  jwt:
+    # 生产/运行期必须通过 JWT_SECRET 注入不少于 32 字节密钥，不提供弱默认值
+    secret: ${JWT_SECRET}
+
+logging:
+  level:
+    root: INFO

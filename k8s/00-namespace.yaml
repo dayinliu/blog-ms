@@ -1,0 +1,8 @@
+# blog-ms K8s 部署清单（契约 v1.0 · ARCHITECTURE.md 第 7 节）
+# 部署顺序与验证命令见 k8s/README.md
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: blog
+  labels:
+    app.kubernetes.io/part-of: blog-ms

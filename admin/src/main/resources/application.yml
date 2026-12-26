@@ -1,0 +1,32 @@
+server:
+  port: 8107
+
+spring:
+  application:
+    name: admin-service
+  cloud:
+    nacos:
+      server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+      discovery:
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+    # BFF 聚合会串行扇出 6 次 Feign 调用（dashboard），超时需明显小于网关/前端等待（Spring Cloud 2023 规范键名）
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 3000
+            read-timeout: 8000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+springdoc:
+  api-docs:
+    enabled: true
+
+logging:
+  level:
+    com.blog.admin: info
