@@ -92,10 +92,10 @@ jobs:
 
           for svc in "${SERVICES[@]}"; do
             SRC="blog/${svc}:${VERSION}"
-            DST_VER="ghcr.io/${OWNER}/blog-ms-${svc}:${VERSION}"
-            DST_SHA="ghcr.io/${OWNER}/blog-ms-${svc}:sha-${sha_short}"
-            docker tag "$SRC" "$DST_VER"
-            docker tag "$SRC" "$DST_SHA"
+            DST_VER="ghcr.io/${OWNER}/blog-ms/${svc}:${VERSION}"
+            DST_SHA="ghcr.io/${OWNER}/blog-ms/${svc}:sha-${sha_short}"
+            printf 'FROM %s\nLABEL org.opencontainers.image.source="%s"\n' "$SRC" "$REPO_URL" | \
+              docker build -q -t "$DST_VER" -t "$DST_SHA" -
             docker push "$DST_VER"
             docker push "$DST_SHA"
             echo "| \`$svc\` | \`$DST_VER\` |" >> "$GITHUB_STEP_SUMMARY"
