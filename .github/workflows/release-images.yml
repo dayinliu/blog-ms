@@ -1,0 +1,102 @@
+name: Release Images
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '已存在的版本标签（例如 v1.0.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "非法版本标签：$VERSION（必须为 vX.Y.Z）" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.meta.outputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag is on main branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --depth=100 || git fetch origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "拒绝构建：标签 ${{ steps.meta.outputs.version }} 不在 main 分支历史上" >&2
+            exit 1
+          fi
+          echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run Maven tests and package
+        run: mvn -B -ntp clean verify
+
+      - name: Build all 11 application images
+        shell: pwsh
+        run: ./docker/dockerfiles/build-images.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Login to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push versioned images to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          OWNER="${{ steps.meta.outputs.owner }}"
+          REPO_URL="https://github.com/${{ github.repository }}"
+          SERVICES=(gateway user article comment search notification media admin interaction portal admin-ui)
+          {
+            echo "## 已发布版本镜像：\`$VERSION\` (\`$sha_short\`)"
+            echo ""
+            echo "| 服务 | 镜像地址 |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for svc in "${SERVICES[@]}"; do
+            SRC="blog/${svc}:${VERSION}"
+            DST_VER="ghcr.io/${OWNER}/blog-ms-${svc}:${VERSION}"
+            DST_SHA="ghcr.io/${OWNER}/blog-ms-${svc}:sha-${sha_short}"
+            docker tag "$SRC" "$DST_VER"
+            docker tag "$SRC" "$DST_SHA"
+            docker push "$DST_VER"
+            docker push "$DST_SHA"
+            echo "| \`$svc\` | \`$DST_VER\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
