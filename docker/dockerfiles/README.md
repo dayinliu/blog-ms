@@ -4,31 +4,33 @@
 
 | 文件 | 用途 | 构建上下文 | 产物镜像 |
 |---|---|---|---|
-| `Dockerfile.service` | 后端通用镜像（eclipse-temurin:17-jre-alpine，`JAVA_OPTS=-Xmx512m`，非 root） | 各后端模块目录 | `blog/{gateway,user,article,comment,search,notification,media,admin}:1.0.0` |
-| `Dockerfile.portal` | 读者端前端（node:20-alpine 构建 + nginx:alpine 运行，SPA try_files + /api 反代） | `frontend/portal` | `blog/portal:1.0.0` |
-| `Dockerfile.admin` | 管理端前端（同上） | `frontend/admin` | `blog/admin-ui:1.0.0` |
-| `build-images.ps1` | 一键构建全部 10 个镜像（校验 JAR 存在，失败即停） | — | — |
+| `Dockerfile.service` | 后端通用镜像（eclipse-temurin:17-jre-alpine，`JAVA_OPTS=-Xmx512m`，非 root） | 各后端模块目录 | `blog/{gateway,user,article,comment,search,notification,media,admin,interaction}:dev-<12 位提交号>` |
+| `Dockerfile.portal` | 读者端前端（node:22-alpine 构建 + nginx:alpine 运行，SPA try_files + /api 反代） | `frontend/portal` | `blog/portal:dev-<12 位提交号>` |
+| `Dockerfile.admin` | 管理端前端（同上） | `frontend/admin` | `blog/admin-ui:dev-<12 位提交号>` |
+| `build-images.ps1` | 一键构建全部 11 个镜像（校验 JAR 存在，失败即停） | — | — |
 
 ## 一键构建
 
 ```powershell
 # 1) 先打包后端 JAR（仓库根目录）
-mvn -pl gateway,user,article,comment,search,notification,media,admin -am package -DskipTests
+mvn clean verify
 
-# 2) 构建 10 个镜像（脚本内部会逐个 docker build）
+# 2) 构建 11 个镜像（脚本内部会逐个 docker build）
 ./docker/dockerfiles/build-images.ps1
 ```
+
+默认标签为 `dev-<12 位提交号>`。加 `-Plan` 可检查 JAR 和构建计划。正式构建请在全新检出的标签上执行 `mvn clean verify`，再执行 `./docker/dockerfiles/build-images.ps1 -Version v1.2.3`。版本必须与当前提交匹配。脚本不推送或部署。
 
 ## 手动构建示例
 
 ```bash
 # 后端（上下文 = 模块目录）
-docker build -f docker/dockerfiles/Dockerfile.service -t blog/user:1.0.0 user
-docker build -f docker/dockerfiles/Dockerfile.service -t blog/admin:1.0.0 admin
+docker build -f docker/dockerfiles/Dockerfile.service -t blog/user:dev-example user
+docker build -f docker/dockerfiles/Dockerfile.service -t blog/admin:dev-example admin
 
 # 前端（上下文 = 对应前端目录）
-docker build -f docker/dockerfiles/Dockerfile.portal -t blog/portal:1.0.0 frontend/portal
-docker build -f docker/dockerfiles/Dockerfile.admin   -t blog/admin-ui:1.0.0 frontend/admin
+docker build -f docker/dockerfiles/Dockerfile.portal -t blog/portal:dev-example frontend/portal
+docker build -f docker/dockerfiles/Dockerfile.admin   -t blog/admin-ui:dev-example frontend/admin
 ```
 
 ## 前端 nginx 配置
