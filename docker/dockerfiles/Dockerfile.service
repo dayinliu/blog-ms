@@ -1,7 +1,7 @@
-# blog-ms 后端服务通用生产镜像（契约 v1.0）——覆盖全部 8 个后端模块。
+# blog-ms 后端服务通用生产镜像（契约 v1.0）——覆盖全部 9 个后端模块。
 #
 # 前置：先在仓库根目录打包（产物在各模块 target/ 下）：
-#   mvn -pl gateway,user,article,comment,search,notification,media,admin -am package -DskipTests
+#   mvn -pl gateway,user,article,comment,search,notification,media,admin,interaction -am verify
 # 构建（构建上下文 = 模块目录），例如：
 #   docker build -f docker/dockerfiles/Dockerfile.service -t blog/user:1.0.0 user
 #   docker build -f docker/dockerfiles/Dockerfile.service -t blog/admin:1.0.0 admin
@@ -19,4 +19,4 @@ USER blog
 # -Xmx512m 为契约约定值；K8s 部署清单同样显式注入 JAVA_OPTS=-Xmx512m
 ENV JAVA_OPTS="-Xmx512m"
 
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar /app/app.jar"]
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

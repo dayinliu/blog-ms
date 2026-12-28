@@ -1,29 +1,29 @@
-# blog-ms 全量镜像构建脚本（契约 v1.0 · 仅本地 docker build，不推送任何仓库）
-#
-# 前置（在仓库根目录执行）：
-#   1. 后端 JAR： mvn -pl gateway,user,article,comment,search,notification,media,admin -am package -DskipTests
-#   2. 前端依赖无需预装（多阶段构建内部 npm ci/install + vite build）
-# 执行：
-#   ./docker/dockerfiles/build-images.ps1
-#
-# 产物（10 个镜像）：
-#   blog/gateway:1.0.0  blog/user:1.0.0  blog/article:1.0.0  blog/comment:1.0.0
-#   blog/search:1.0.0   blog/notification:1.0.0  blog/media:1.0.0  blog/admin:1.0.0
-#   blog/portal:1.0.0   blog/admin-ui:1.0.0
-#
-# 本脚本只负责构建；不执行 docker push / kubectl 等任何部署动作。
-
+﻿# 在仓库根目录执行 mvn clean verify 后构建 9 个 Java 服务和 2 个前端。
+# 只构建本地镜像。默认使用提交号，正式版本显式传入 -Version vX.Y.Z。
+param(
+    [ValidatePattern('^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')]
+    [string]$Version,
+    [switch]$Plan
+)
 $ErrorActionPreference = "Stop"
-$Version = "1.0.0"
-
-# 仓库根目录 = docker/dockerfiles/ 上两级
-$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
+$Revision = git -C $Root rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "无法确定 Git 提交" }
+if (!$Version) { $Tag = "dev-" + $Revision.Substring(0,12) }
+else {
+    $Changes = git -C $Root status --porcelain
+    if ($LASTEXITCODE -ne 0 -or $Changes) { throw "正式构建要求干净工作区" }
+    $Tagged = git -C $Root rev-parse --verify --quiet "refs/tags/$Version^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $Tagged -ne $Revision) { throw "版本标签必须指向当前提交" }
+    $Tag = $Version
+}
 $Dockerfiles = Join-Path $Root "docker\dockerfiles"
 
 function Build-Image {
     param([string]$Dockerfile, [string]$Image, [string]$Context)
     Write-Host "==> docker build -f $Dockerfile -t $Image $Context"
-    docker build -f $Dockerfile -t $Image $Context
+    if ($Plan) { return }
+    docker build --label "org.opencontainers.image.revision=$Revision" --label "org.opencontainers.image.version=$Tag" -f $Dockerfile -t $Image $Context
     if ($LASTEXITCODE -ne 0) {
         Write-Error "构建失败：$Image (exit $LASTEXITCODE)"
         exit $LASTEXITCODE
@@ -33,23 +33,21 @@ function Build-Image {
 # ---------- 后端 9 个镜像（通用 Dockerfile，上下文 = 模块目录） ----------
 $Modules = @("gateway", "user", "article", "comment", "search", "notification", "media", "admin", "interaction")
 foreach ($m in $Modules) {
-    $jar = Get-ChildItem -Path (Join-Path $Root "$m\target\*.jar") -ErrorAction SilentlyContinue |
+    $jar = @(Get-ChildItem -Path (Join-Path $Root "$m/target/*.jar") -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike "*.original" } |
-        Select-Object -First 1
-    if (-not $jar) {
-        Write-Error "缺少 JAR：$m/target/*.jar —— 请先执行 mvn -pl ... -am package -DskipTests"
+        Select-Object -ExpandProperty FullName)
+    if ($jar.Count -ne 1) {
+        Write-Error "要求唯一 JAR：$m/target/*.jar，请先执行 mvn clean verify"
         exit 1
     }
     Build-Image -Dockerfile (Join-Path $Dockerfiles "Dockerfile.service") `
-        -Image "blog/${m}:$Version" -Context (Join-Path $Root $m)
+        -Image "blog/${m}:$Tag" -Context (Join-Path $Root $m)
 }
 
 # ---------- 前端 2 个镜像（多阶段 node 构建 + nginx 运行） ----------
 Build-Image -Dockerfile (Join-Path $Dockerfiles "Dockerfile.portal") `
-    -Image "blog/portal:$Version" -Context (Join-Path $Root "frontend\portal")
+    -Image "blog/portal:$Tag" -Context (Join-Path $Root "frontend\portal")
 Build-Image -Dockerfile (Join-Path $Dockerfiles "Dockerfile.admin") `
-    -Image "blog/admin-ui:$Version" -Context (Join-Path $Root "frontend\admin")
+    -Image "blog/admin-ui:$Tag" -Context (Join-Path $Root "frontend\admin")
 
-Write-Host ""
-Write-Host "全部 10 个镜像构建完成："
-docker images --format "{{.Repository}}:{{.Tag}}  {{.Size}}" | Select-String "^blog/"
+Write-Host "版本 ${Tag}，提交 $Revision，共 11 个镜像"
