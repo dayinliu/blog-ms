@@ -90,13 +90,26 @@ jobs:
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          push_with_retry() {
+            local img="$1"
+            for attempt in 1 2 3 4 5; do
+              if docker push "$img"; then
+                return 0
+              fi
+              local wait_sec=$((attempt * 15))
+              echo "推送 $img 失败（第 $attempt 次），${wait_sec}s 后重试..." >&2
+              sleep "$wait_sec"
+            done
+            return 1
+          }
+
           for svc in "${SERVICES[@]}"; do
             SRC="blog/${svc}:${VERSION}"
             DST_VER="ghcr.io/${OWNER}/blog-ms/${svc}:${VERSION}"
             DST_SHA="ghcr.io/${OWNER}/blog-ms/${svc}:sha-${sha_short}"
             printf 'FROM %s\nLABEL org.opencontainers.image.source="%s"\n' "$SRC" "$REPO_URL" | \
               docker build -q -t "$DST_VER" -t "$DST_SHA" -
-            docker push "$DST_VER"
-            docker push "$DST_SHA"
+            push_with_retry "$DST_VER"
+            push_with_retry "$DST_SHA"
             echo "| \`$svc\` | \`$DST_VER\` |" >> "$GITHUB_STEP_SUMMARY"
           done
