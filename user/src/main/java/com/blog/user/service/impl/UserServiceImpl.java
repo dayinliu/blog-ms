@@ -126,6 +126,39 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void changeAdminPassword(long uid, String currentPassword, String newPassword) {
+        if (newPassword.codePointCount(0, newPassword.length()) < 15 ||
+                newPassword.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "新密码至少 15 个字符，且不超过 72 个 UTF-8 字节");
+        }
+        User user = requireUser(uid);
+        if (!Roles.ADMIN.equals(user.getRole()) || !User.STATUS_ACTIVE.equals(user.getStatus())) {
+            throw new BizException(ErrorCode.FORBIDDEN, "需要有效的管理员身份");
+        }
+        checkLoginFailLimit(user.getUsername());
+        if (!passwordEncoder.matches(currentPassword, user.getPassword())) {
+            recordLoginFail(user.getUsername());
+            throw new BizException(ErrorCode.BAD_REQUEST, "当前密码不正确");
+        }
+        if (passwordEncoder.matches(newPassword, user.getPassword())) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "请使用不同的新密码");
+        }
+        int version = tokenVersionOf(user);
+        int changed = userMapper.update(null, new LambdaUpdateWrapper<User>()
+                .eq(User::getId, uid).eq(User::getRole, Roles.ADMIN)
+                .eq(User::getStatus, User.STATUS_ACTIVE).eq(User::getTokenVersion, version)
+                .set(User::getPassword, passwordEncoder.encode(newPassword))
+                .set(User::getTokenVersion, version + 1));
+        if (changed != 1) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "账号状态已变化，请重新登录");
+        }
+        writeAuthStateStrict(uid, User.STATUS_ACTIVE, Roles.ADMIN, version + 1, null);
+        writeTokenMinIatStrict(uid, System.currentTimeMillis());
+        clearLoginFail(user.getUsername());
+    }
+
+    @Override
     public AuthResponse login(LoginRequest req) {
         String username = req.getUsername().trim();
         checkLoginFailLimit(username);
@@ -459,7 +492,7 @@ public class UserServiceImpl implements UserService {
     private void cacheAuthStateBestEffort(long uid, String status, String role, int tokenVersion, String banReason) {
         try {
             String encoded = AuthCacheKeys.encodeAuthState(status, role, tokenVersion, banReason);
-            redisTemplate.opsForValue().set(AUTH_STATE_KEY_PREFIX + uid, encoded);
+            redisTemplate.opsForValue().setIfAbsent(AUTH_STATE_KEY_PREFIX + uid, encoded);
         } catch (Exception e) {
             log.warn("回填 Redis 统一鉴权态失败（网关将按需回源）uid={}: {}", uid, e.getMessage());
         }

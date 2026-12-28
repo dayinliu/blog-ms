@@ -14,6 +14,7 @@ import com.blog.user.dto.UpdateRoleRequest;
 import com.blog.user.dto.UserProfileDTO;
 import com.blog.user.service.UserService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -37,6 +38,16 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 public class UserController {
 
     private final UserService userService;
+
+    public record PasswordChange(@NotBlank String currentPassword, @NotBlank String newPassword) {
+        @Override public String toString() { return "PasswordChange[redacted]"; }
+    }
+
+    @PutMapping("/admin/password")
+    public Result<Void> changePassword(@Valid @RequestBody PasswordChange req) {
+        userService.changeAdminPassword(UserContext.requireAdmin().id(), req.currentPassword(), req.newPassword());
+        return Result.ok();
+    }
 
     @PostMapping("/register")
     public Result<AuthResponse> register(@Valid @RequestBody RegisterRequest req) {

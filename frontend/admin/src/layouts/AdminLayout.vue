@@ -59,6 +59,7 @@
             </span>
             <template #dropdown>
               <el-dropdown-menu>
+                <el-dropdown-item command="password">修改密码</el-dropdown-item>
                 <el-dropdown-item command="logout">
                   <el-icon><SwitchButton /></el-icon>退出登录
                 </el-dropdown-item>
@@ -67,6 +68,7 @@
           </el-dropdown>
         </div>
       </el-header>
+      <PasswordDialog v-model="editingPassword" @changed="onCommand('logout')" />
 
       <!-- 页面内容 -->
       <el-main class="admin-main">
@@ -81,6 +83,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { getDashboard } from '@/api/admin'
+import PasswordDialog from '@/components/PasswordDialog.vue'
+
+const editingPassword = ref(false)
 
 const route = useRoute()
 const router = useRouter()
@@ -124,6 +129,10 @@ onBeforeUnmount(() => {
 })
 
 async function onCommand(command) {
+  if (command === 'password') {
+    editingPassword.value = true
+    return
+  }
   if (command !== 'logout') return
   auth.logout()
   router.replace({ name: 'login' })

@@ -320,7 +320,7 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
                         if (backfillTemplate != null) {
                             String encoded = AuthCacheKeys.encodeAuthState(status, role, currentTv, banReason);
                             return backfillTemplate.opsForValue()
-                                    .set(AUTH_STATE_KEY_PREFIX + uid, encoded)
+                                    .setIfAbsent(AUTH_STATE_KEY_PREFIX + uid, encoded)
                                     .onErrorReturn(false)
                                     .thenReturn(evaluated);
                         }
