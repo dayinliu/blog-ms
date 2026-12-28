@@ -49,6 +49,35 @@ class UserApiIntegrationTest {
     private long adminId;
     private long aliceId;
 
+    private void changePassword(long uid, String role, String current, String next, int code) throws Exception {
+        mockMvc.perform(put("/api/v1/user/admin/password")
+                        .header(AuthHeaders.USER_ID, String.valueOf(uid))
+                        .header(AuthHeaders.USERNAME, "change-it")
+                        .header(AuthHeaders.USER_ROLE, role)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + current + "\",\"newPassword\":\"" + next + "\"}"))
+                .andExpect(jsonPath("$.code").value(code));
+    }
+
+    @Test
+    void adminChangesOnlyOwnPasswordAndRevokesSessions() throws Exception {
+        String old = "test-password-before";
+        String next = "test-password-after";
+        long uid = ensureUser("change-it-" + System.nanoTime(), old, "ADMIN");
+        changePassword(aliceId, "USER", "alice123", next, 40301);
+        changePassword(uid, "ADMIN", "wrong", next, 40001);
+        changePassword(uid, "ADMIN", old, old, 40001);
+        changePassword(uid, "ADMIN", old, "short", 40001);
+        changePassword(uid, "ADMIN", old, "密".repeat(25), 40001);
+        assertEquals(1, userMapper.selectById(uid).getTokenVersion());
+        changePassword(uid, "ADMIN", old, next, 0);
+        User updated = userMapper.selectById(uid);
+        assertEquals(2, updated.getTokenVersion());
+        assertTrue(passwordEncoder.matches(next, updated.getPassword()));
+        assertFalse(passwordEncoder.matches(old, updated.getPassword()));
+        org.mockito.Mockito.verify(redisTemplate.opsForValue()).set("user:auth:" + uid, "ACTIVE|ADMIN|2|");
+    }
+
     @BeforeEach
     @SuppressWarnings("unchecked")
     void seed() {

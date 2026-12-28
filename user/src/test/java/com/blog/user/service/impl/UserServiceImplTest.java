@@ -514,7 +514,7 @@ class UserServiceImplTest {
         assertEquals("USER", state.getRole());
         assertEquals(4, state.getTokenVersion());
         assertEquals("恶意引流", state.getBanReason());
-        verify(valueOperations).set(UserServiceImpl.AUTH_STATE_KEY_PREFIX + 5, "BANNED|USER|4|恶意引流");
+        verify(valueOperations).setIfAbsent(UserServiceImpl.AUTH_STATE_KEY_PREFIX + 5, "BANNED|USER|4|恶意引流");
     }
 
     @Test

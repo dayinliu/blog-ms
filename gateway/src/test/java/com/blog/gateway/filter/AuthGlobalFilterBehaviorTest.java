@@ -55,7 +55,7 @@ class AuthGlobalFilterBehaviorTest {
         valueOps = mock(ReactiveValueOperations.class);
         when(redisTemplate.opsForValue()).thenReturn(valueOps);
         when(valueOps.get(anyString())).thenReturn(Mono.empty());
-        when(valueOps.set(anyString(), anyString())).thenReturn(Mono.just(true));
+        when(valueOps.setIfAbsent(anyString(), anyString())).thenReturn(Mono.just(true));
         ObjectProvider<ReactiveStringRedisTemplate> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(redisTemplate);
         filter = new AuthGlobalFilter(provider, SECRET);
@@ -181,7 +181,7 @@ class AuthGlobalFilterBehaviorTest {
         fallbackFilter.filter(exchange, chain).block();
 
         assertEquals(HttpStatus.UNAUTHORIZED, exchange.getResponse().getStatusCode());
-        verify(valueOps).set(AuthGlobalFilter.AUTH_STATE_KEY_PREFIX + 2, "ACTIVE|USER|2|");
+        verify(valueOps).setIfAbsent(AuthGlobalFilter.AUTH_STATE_KEY_PREFIX + 2, "ACTIVE|USER|2|");
         verify(chain, never()).filter(any(ServerWebExchange.class));
     }
 
