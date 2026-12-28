@@ -6,7 +6,7 @@
       <el-form-item label="当前密码">
         <el-input v-model="current" type="password" autocomplete="current-password" show-password />
       </el-form-item>
-      <el-form-item label="新密码（至少 15 个字符）">
+      <el-form-item label="新密码（至少 8 位）">
         <el-input v-model="next" type="password" autocomplete="new-password" show-password />
       </el-form-item>
       <el-form-item label="确认新密码">
@@ -38,8 +38,8 @@ function reset() {
 async function submit() {
   if (saving.value) return
   if (!current.value) return ElMessage.warning('请输入当前密码')
-  if (Array.from(next.value).length < 15 || new TextEncoder().encode(next.value).length > 72) {
-    return ElMessage.warning('新密码至少 15 个字符，且不超过 72 个 UTF-8 字节')
+  if (Array.from(next.value).length < 8 || new TextEncoder().encode(next.value).length > 72) {
+    return ElMessage.warning('新密码需至少 8 位，且不能超过 72 字节')
   }
   if (next.value !== confirm.value) return ElMessage.warning('两次输入的新密码不一致')
   if (current.value === next.value) return ElMessage.warning('请使用不同的新密码')

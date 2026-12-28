@@ -128,9 +128,9 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void changeAdminPassword(long uid, String currentPassword, String newPassword) {
-        if (newPassword.codePointCount(0, newPassword.length()) < 15 ||
+        if (newPassword.codePointCount(0, newPassword.length()) < 8 ||
                 newPassword.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 72) {
-            throw new BizException(ErrorCode.BAD_REQUEST, "新密码至少 15 个字符，且不超过 72 个 UTF-8 字节");
+            throw new BizException(ErrorCode.BAD_REQUEST, "新密码需至少 8 位，且不能超过 72 字节");
         }
         User user = requireUser(uid);
         if (!Roles.ADMIN.equals(user.getRole()) || !User.STATUS_ACTIVE.equals(user.getStatus())) {
