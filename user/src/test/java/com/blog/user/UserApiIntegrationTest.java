@@ -62,12 +62,12 @@ class UserApiIntegrationTest {
     @Test
     void adminChangesOnlyOwnPasswordAndRevokesSessions() throws Exception {
         String old = "test-password-before";
-        String next = "test-password-after";
+        String next = "pass1234";
         long uid = ensureUser("change-it-" + System.nanoTime(), old, "ADMIN");
         changePassword(aliceId, "USER", "alice123", next, 40301);
         changePassword(uid, "ADMIN", "wrong", next, 40001);
         changePassword(uid, "ADMIN", old, old, 40001);
-        changePassword(uid, "ADMIN", old, "short", 40001);
+        changePassword(uid, "ADMIN", old, "1234567", 40001);
         changePassword(uid, "ADMIN", old, "密".repeat(25), 40001);
         assertEquals(1, userMapper.selectById(uid).getTokenVersion());
         changePassword(uid, "ADMIN", old, next, 0);
