@@ -37,7 +37,10 @@ spec:
         - name: mysql
           image: mysql:8.4
           imagePullPolicy: IfNotPresent
+          args: ["--default-time-zone=+08:00"]
           env:
+            - name: TZ
+              value: "Asia/Shanghai"
             - name: MYSQL_ROOT_PASSWORD
               valueFrom:
                 secretKeyRef:

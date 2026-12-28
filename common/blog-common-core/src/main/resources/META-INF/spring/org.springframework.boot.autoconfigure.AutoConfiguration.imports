@@ -1,1 +1,2 @@
+com.blog.common.core.TimeZoneAutoConfiguration
 com.blog.common.core.UserContextAutoConfiguration
