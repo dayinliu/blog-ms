@@ -21,6 +21,8 @@ public interface UserService {
     /** 登录；status=BANNED 拒绝签发 JWT（40301，附封禁原因）。 */
     AuthResponse login(LoginRequest req);
 
+    void changeAdminPassword(long uid, String currentPassword, String newPassword);
+
     /** 当前登录用户资料（读 X-User-Id，含封禁态字段）。 */
     UserInfoDTO me(long uid);
 
