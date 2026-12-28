@@ -301,7 +301,7 @@ button { font-size: inherit; color: inherit; border: 0; background: none; paddin
 }
 .lead { grid-area: 1 / 1 / 3 / 2; }
 .feature img,.feature::after {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -1;
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center; z-index: -1;
   transition: transform .45s;
 }
 .feature:hover img { transform: scale(1.035); }
@@ -371,13 +371,14 @@ small { color: var(--portal-text-muted); }
   .controls { margin: auto 20px 16px; }
 }
 @media(max-width: 740px) {
-  .showcase { grid-template-columns: repeat(2,minmax(0,1fr)); grid-template-rows: 230px 126px; height: auto; --gap: 10px; margin-bottom: 14px; }
-  .lead { grid-area: 1 / 1 / 2 / 3; }
-  .pick { top: 16px; left: 16px; font-size: 12px; }
-  .controls { grid-area: 1 / 1 / 2 / 3; margin: auto 14px 12px; }
-  .lead .caption { inset: auto 16px 54px; }
-  .lead h2 { font-size: clamp(19px,5.1vw,23px); }
-  .caption p { font-size: 13px; margin-top: 6px; line-height: 1.5; }
+  .showcase { grid-template-columns: repeat(2,minmax(0,1fr)); grid-template-rows: auto 126px; height: auto; --gap: 10px; margin-bottom: 14px; }
+  .lead { grid-area: 1 / 1 / 2 / 3; aspect-ratio: 2 / 1; min-height: 175px; }
+  .pick { top: 12px; left: 12px; font-size: 12px; padding: 4px 10px; }
+  .controls { grid-area: 1 / 1 / 2 / 3; margin: auto 12px 10px; }
+  .arrow { width: 28px; height: 28px; }
+  .lead .caption { inset: auto 14px 44px; }
+  .lead h2 { font-size: clamp(17px,4.6vw,22px); line-height: 1.3; -webkit-line-clamp: 1; }
+  .lead .caption p { font-size: 12px; margin-top: 4px; line-height: 1.4; -webkit-line-clamp: 1; }
   .caption { inset: auto 12px 12px; }
   h2 { font-size: 15px; }
   .topic { font-size: 11px; padding: 2px 6px; }

@@ -15,6 +15,7 @@ x-app: &app
     MINIO_PUBLIC_URL: /blog-media
     MINIO_ACCESS_KEY: blog
     MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-blog-local}
+    TZ: Asia/Shanghai
     JAVA_OPTS: -Xmx384m -XX:ActiveProcessorCount=2
   depends_on:
     mysql: {condition: service_healthy}
@@ -27,7 +28,9 @@ x-app: &app
 services:
   mysql:
     image: mysql:8.4
+    command: ["--default-time-zone=+08:00"]
     environment:
+      TZ: Asia/Shanghai
       MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-blog-local}
       MYSQL_ROOT_HOST: "%"
     volumes:

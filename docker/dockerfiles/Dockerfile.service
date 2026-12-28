@@ -17,6 +17,7 @@ RUN addgroup -S blog && adduser -S blog -G blog
 USER blog
 
 # -Xmx512m 为契约约定值；K8s 部署清单同样显式注入 JAVA_OPTS=-Xmx512m
+ENV TZ="Asia/Shanghai"
 ENV JAVA_OPTS="-Xmx512m"
 
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
+ENTRYPOINT ["sh", "-c", "exec java -Duser.timezone=${TZ:-Asia/Shanghai} $JAVA_OPTS -jar /app/app.jar"]
