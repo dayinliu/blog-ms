@@ -643,6 +643,101 @@ class ArticleServiceImplTest {
         assertEquals(0L, detail.getViewCount());
     }
 
+    @Test
+    void getDetail_enrichesAuthorNicknameAndAvatar() {
+        UserContext.clear();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+        when(userClient.batchGetByIds(List.of(AUTHOR_ID))).thenReturn(Result.ok(Map.of(
+                AUTHOR_ID, new UserInfoDTO(AUTHOR_ID, "alice", "爱丽丝", "http://a/7.png", null, "USER", null))));
+
+        ArticleDetailDTO detail = service.getDetail(1L);
+
+        assertEquals("alice", detail.getAuthorName());
+        assertEquals("爱丽丝", detail.getAuthorNickname());
+        assertEquals("http://a/7.png", detail.getAuthorAvatar());
+    }
+
+    @Test
+    void getDetail_userServiceDown_degradesAuthorFieldsToNull() {
+        UserContext.clear();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+        when(userClient.batchGetByIds(any())).thenThrow(new RuntimeException("user down"));
+
+        ArticleDetailDTO detail = service.getDetail(1L);
+
+        assertEquals("alice", detail.getAuthorName());
+        assertNull(detail.getAuthorNickname());
+        assertNull(detail.getAuthorAvatar());
+    }
+
+    @Test
+    void getDetail_blankAuthorNickname_fallsBackToUsernameAndKeepsAvatar() {
+        UserContext.clear();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+        when(userClient.batchGetByIds(List.of(AUTHOR_ID))).thenReturn(Result.ok(Map.of(
+                AUTHOR_ID, new UserInfoDTO(AUTHOR_ID, "alice", "   ", "http://a/7.png", null, "USER", null))));
+
+        ArticleDetailDTO detail = service.getDetail(1L);
+
+        assertEquals("alice", detail.getAuthorNickname());
+        assertEquals("http://a/7.png", detail.getAuthorAvatar());
+    }
+
+    @Test
+    void getDetail_blankAvatarUrl_normalizesToNull() {
+        UserContext.clear();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+        when(userClient.batchGetByIds(List.of(AUTHOR_ID))).thenReturn(Result.ok(Map.of(
+                AUTHOR_ID, new UserInfoDTO(AUTHOR_ID, "alice", "爱丽丝", "   ", null, "USER", null))));
+
+        ArticleDetailDTO detail = service.getDetail(1L);
+
+        assertEquals("爱丽丝", detail.getAuthorNickname());
+        assertNull(detail.getAuthorAvatar());
+    }
+
+    @Test
+    void getDetail_nullAuthorId_skipsUserLookupWithoutNpe() {
+        UserContext.clear();
+        Article article = published(AUTHOR_ID);
+        article.setAuthorId(null);
+        when(articleMapper.selectById(1L)).thenReturn(article);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        ArticleDetailDTO detail = service.getDetail(1L);
+
+        assertNull(detail.getAuthorNickname());
+        assertNull(detail.getAuthorAvatar());
+        verifyNoInteractions(userClient);
+    }
+
+    @Test
+    void listAdmin_batchEnrichesAuthorNicknameAndAvatar() {
+        Article first = published(AUTHOR_ID);
+        Article second = published(OTHER_ID);
+        second.setId(2L);
+        second.setAuthorName("bob");
+        when(articleMapper.selectAdminList(0L, 10, null, null, null, null)).thenReturn(List.of(first, second));
+        when(articleMapper.countAdminList(null, null, null, null)).thenReturn(2L);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+        when(userClient.batchGetByIds(List.of(AUTHOR_ID, OTHER_ID))).thenReturn(Result.ok(Map.of(
+                AUTHOR_ID, new UserInfoDTO(AUTHOR_ID, "alice", "爱丽丝", "http://a/7.png", null, "USER", null),
+                OTHER_ID, new UserInfoDTO(OTHER_ID, "bob", "鲍勃", "http://a/8.png", null, "USER", null))));
+
+        PageResult<ArticleDetailDTO> result = service.listAdmin(1, 10, null, null, null, null);
+
+        assertEquals(2L, result.getTotal());
+        assertEquals("爱丽丝", result.getList().get(0).getAuthorNickname());
+        assertEquals("http://a/7.png", result.getList().get(0).getAuthorAvatar());
+        assertEquals("鲍勃", result.getList().get(1).getAuthorNickname());
+        assertEquals("http://a/8.png", result.getList().get(1).getAuthorAvatar());
+        verify(userClient, times(1)).batchGetByIds(List.of(AUTHOR_ID, OTHER_ID));
+    }
+
     // ---------- 公开列表与作者富化 ----------
 
     @Test

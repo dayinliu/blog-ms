@@ -425,6 +425,9 @@ public class ArticleServiceImpl implements ArticleService {
             recordView(article);
         }
         ArticleDetailDTO detail = toDetail(article);
+        fillAuthor(article, detail, article.getAuthorId() == null
+                ? Map.of()
+                : loadUsersByIds(List.of(article.getAuthorId())));
         // 登录态富化：liked/favorited/followedAuthor（Feign 异常降级 false，不阻塞详情）
         if (user != null) {
             try {
@@ -484,7 +487,8 @@ public class ArticleServiceImpl implements ArticleService {
         long total = articleMapper.countAdminList(st, rst, authorId, kw);
         Map<Long, List<String>> tagMap = loadTagNamesByArticleIds(rows.stream().map(Article::getId).toList());
         Map<Long, String> categoryNames = loadCategoryNames(rows);
-        List<ArticleDetailDTO> list = rows.stream().map(a -> toDetail(a, tagMap, categoryNames)).toList();
+        Map<Long, UserInfoDTO> users = loadUsersByIds(rows.stream().map(Article::getAuthorId).toList());
+        List<ArticleDetailDTO> list = rows.stream().map(a -> toDetail(a, tagMap, categoryNames, users)).toList();
         return PageResult.of(total, list);
     }
 
@@ -797,14 +801,17 @@ public class ArticleServiceImpl implements ArticleService {
     private ArticleDetailDTO toDetail(Article article) {
         return toDetail(article,
                 loadTagNamesByArticleIds(List.of(article.getId())),
-                loadCategoryNames(List.of(article)));
+                loadCategoryNames(List.of(article)),
+                Map.of());
     }
 
     private ArticleDetailDTO toDetail(Article article,
                                       Map<Long, List<String>> tagNames,
-                                      Map<Long, String> categoryNames) {
+                                      Map<Long, String> categoryNames,
+                                      Map<Long, UserInfoDTO> users) {
         ArticleDetailDTO detail = new ArticleDetailDTO();
         fillCard(article, detail, tagNames, categoryNames);
+        fillAuthor(article, detail, users);
         detail.setContent(article.getContent());
         detail.setStatus(article.getStatus());
         detail.setUpdatedAt(article.getUpdatedAt());
@@ -824,14 +831,21 @@ public class ArticleServiceImpl implements ArticleService {
         for (Article row : rows) {
             ArticleCardDTO card = new ArticleCardDTO();
             fillCard(row, card, tagNames, categoryNames);
-            UserInfoDTO author = users.get(row.getAuthorId());
-            if (author != null) {
-                card.setAuthorNickname(firstNonBlank(author.getNickname(), author.getUsername()));
-                card.setAuthorAvatar(author.getAvatarUrl());
-            }
+            fillAuthor(row, card, users);
             cards.add(card);
         }
         return cards;
+    }
+
+    private void fillAuthor(Article article, ArticleCardDTO card, Map<Long, UserInfoDTO> users) {
+        if (article.getAuthorId() == null || users == null || users.isEmpty()) {
+            return;
+        }
+        UserInfoDTO author = users.get(article.getAuthorId());
+        if (author != null) {
+            card.setAuthorNickname(firstNonBlank(author.getNickname(), author.getUsername()));
+            card.setAuthorAvatar(blankToNull(author.getAvatarUrl()));
+        }
     }
 
     private void fillCard(Article article, ArticleCardDTO card,

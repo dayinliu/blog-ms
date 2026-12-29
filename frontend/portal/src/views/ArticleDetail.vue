@@ -38,7 +38,15 @@ const article = ref(null)
 const html = computed(() => renderMarkdown(article.value?.content))
 
 const displayName = computed(
-  () => article.value?.authorNickname || article.value?.authorName || '佚名'
+  () =>
+    article.value?.authorNickname ||
+    authorProfile.value?.nickname ||
+    article.value?.authorName ||
+    '佚名'
+)
+
+const authorAvatar = computed(
+  () => article.value?.authorAvatar || authorProfile.value?.avatarUrl || undefined
 )
 
 /* ---- 互动态（优先用详情返回的 liked/favorited，操作后以 InteractionStatusDTO 同步） ---- */
@@ -97,13 +105,17 @@ async function toggleFavorite() {
 /* ---- 右侧作者名片（公开主页聚合接口，含 bio/统计/followed） ---- */
 const authorProfile = ref(null)
 const authorFollowed = ref(false)
+let loadSeq = 0
 
-async function loadAuthorProfile(authorId) {
+async function loadAuthorProfile(authorId, seq) {
   authorProfile.value = null
   try {
-    authorProfile.value = await getPublicProfile(authorId)
-    authorFollowed.value = Boolean(authorProfile.value?.followed)
+    const profile = await getPublicProfile(authorId)
+    if (seq !== loadSeq) return
+    authorProfile.value = profile
+    authorFollowed.value = Boolean(profile?.followed)
   } catch {
+    if (seq !== loadSeq) return
     authorProfile.value = null
     authorFollowed.value = Boolean(article.value?.followedAuthor)
   }
@@ -233,25 +245,33 @@ function goAuthorPage() {
 
 /* ---- 加载与路由切换 ---- */
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   notFound.value = false
   article.value = null
+  authorProfile.value = null
+  authorFollowed.value = false
   try {
     const data = await getArticleDetail(route.params.id)
+    if (seq !== loadSeq) return
     article.value = data
     liked.value = Boolean(data?.liked)
     favorited.value = Boolean(data?.favorited)
     likeCount.value = Number(data?.likeCount) || 0
     favoriteCount.value = Number(data?.favoriteCount) || 0
+    authorFollowed.value = Boolean(data?.followedAuthor)
     if (data?.authorId) {
-      loadAuthorProfile(data.authorId)
+      loadAuthorProfile(data.authorId, seq)
     }
     loadStatus()
   } catch {
+    if (seq !== loadSeq) return
     article.value = null
     notFound.value = true
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -357,7 +377,7 @@ watch(
 
               <div class="detail-meta">
                 <span class="detail-author-line" @click="goAuthorPage">
-                  <el-avatar :size="24" :src="article.authorAvatar || undefined">
+                  <el-avatar :size="24" :src="authorAvatar">
                     {{ displayName.slice(0, 1).toUpperCase() }}
                   </el-avatar>
                   {{ displayName }}
@@ -477,7 +497,7 @@ watch(
                 <el-avatar
                   :size="48"
                   class="author-avatar"
-                  :src="article.authorAvatar || undefined"
+                  :src="authorAvatar"
                   @click="goAuthorPage"
                 >
                   {{ displayName.slice(0, 1).toUpperCase() }}
