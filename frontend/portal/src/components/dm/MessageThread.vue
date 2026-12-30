@@ -479,10 +479,6 @@ defineExpose({ scrollToBottom, getScrollMetrics, restoreAnchorAfterPrepend })
   overflow-wrap: anywhere;
 }
 
-.dm-bubble.is-image {
-  padding: 6px;
-}
-
 .dm-bubble.is-peer {
   background: #fff;
   color: var(--portal-text-primary, #152e2d);
@@ -494,6 +490,12 @@ defineExpose({ scrollToBottom, getScrollMetrics, restoreAnchorAfterPrepend })
   background: var(--el-color-primary);
   color: #fff;
   border-top-right-radius: 4px;
+}
+
+.dm-bubble.is-image {
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 
 .dm-bubble.is-pending {
