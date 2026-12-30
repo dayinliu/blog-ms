@@ -91,6 +91,9 @@ services:
       <<: *app-env
       MYSQL_USERNAME: root
       JWT_SECRET: ${JWT_SECRET:?请设置至少32位JWT_SECRET环境变量}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     build:
       context: ./user
       dockerfile: ../docker/dockerfiles/Dockerfile.service
