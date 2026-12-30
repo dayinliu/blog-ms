@@ -3,13 +3,15 @@ import { reactive, ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { submitReport } from '@/api/interaction'
 
+import { normalizeReportTargetId } from '@/utils/dm'
+
 /**
- * 举报弹窗：文章 / 评论通用。
+ * 举报弹窗：文章 / 评论 / 私信消息通用。
  * v-model 控制显隐；props 传 {targetType, targetId, targetLabel}；成功后 emit('reported')。
  */
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
-  targetType: { type: String, required: true }, // ARTICLE | COMMENT
+  targetType: { type: String, required: true }, // ARTICLE | COMMENT | MESSAGE
   targetId: { type: [Number, String], default: null },
   targetLabel: { type: String, default: '' }
 })
@@ -40,9 +42,10 @@ const rules = {
 
 const targetText = computed(() => {
   const label = (props.targetLabel || '').slice(0, 30)
-  return props.targetType === 'ARTICLE'
-    ? `文章：${label}${(props.targetLabel || '').length > 30 ? '…' : ''}`
-    : `评论：${label}${(props.targetLabel || '').length > 30 ? '…' : ''}`
+  const suffix = (props.targetLabel || '').length > 30 ? '…' : ''
+  if (props.targetType === 'ARTICLE') return `文章：${label}${suffix}`
+  if (props.targetType === 'MESSAGE') return label ? `私信消息：${label}${suffix}` : '私信消息'
+  return `评论：${label}${suffix}`
 })
 
 async function onSubmit() {
@@ -52,7 +55,7 @@ async function onSubmit() {
   try {
     await submitReport({
       targetType: props.targetType,
-      targetId: Number(props.targetId),
+      targetId: normalizeReportTargetId(props.targetId),
       reasonType: form.reasonType,
       reasonDetail: (form.reasonDetail || '').trim() || undefined
     })

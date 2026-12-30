@@ -21,6 +21,9 @@ public class MinioProperties {
     /** bucket 名（不存在则启动时创建并设置匿名只读策略）。 */
     private String bucket = "blog-media";
 
+    /** 私信私有 bucket 名（DM v1.0 §6.2）：仅创建，绝不设置匿名读策略。 */
+    private String privateBucket = "blog-media-private";
+
     /** 对象公开访问 URL 前缀（如 CDN/网关地址）；留空则回退 endpoint + "/" + bucket。 */
     private String publicUrl = "";
 }

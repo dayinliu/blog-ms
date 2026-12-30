@@ -24,10 +24,25 @@ FROM nginx:alpine
 COPY --from=build /app/dist /usr/share/nginx/html
 
 # SPA 单页应用配置：/api 反代 Gateway + /blog-media 只读反代 MinIO 公开桶 + 非文件请求回退 index.html
+# DM v1.0 §8.7：安全日志格式 dm_ws_safe（仅 $uri，禁止 $request/$request_uri/$args 与敏感请求头），
+# 挂载于 server、精确 WS location 与 /api/；精确 WS location 代理 upgrade 头并保留 Host/Origin。
 RUN printf '%s\n' \
+      'log_format dm_ws_safe' \
+      '    '"'"'$remote_addr - $remote_user [$time_local] '"'"'' \
+      '    '"'"'"$request_method $uri $server_protocol" '"'"'' \
+      '    '"'"'$status $body_bytes_sent'"'"';' \
+      '' \
+      'server {' \
+      '    listen 80 default_server;' \
+      '    server_name _;' \
+      '    access_log /var/log/nginx/access.log dm_ws_safe;' \
+      '    return 403;' \
+      '}' \
+      '' \
       'server {' \
       '    listen 80;' \
-      '    server_name _;' \
+      '    # 默认仅放行本地开发 Host；生产部署请在此列出合法域名或挂载自定义 default.conf' \
+      '    server_name localhost 127.0.0.1;' \
       '' \
       '    root /usr/share/nginx/html;' \
       '    index index.html;' \
@@ -35,12 +50,37 @@ RUN printf '%s\n' \
       '    # 媒体上传 multipart 兜底（media-service 业务限制单文件 5MB）' \
       '    client_max_body_size 10m;' \
       '' \
-      '    # /api 反向代理到 Gateway（K8s 集群内 DNS；其他环境按需修改）' \
-      '    location /api/ {' \
+      '    # DM v1.0：安全访问日志（不含查询串与敏感请求头）' \
+      '    access_log /var/log/nginx/access.log dm_ws_safe;' \
+      '' \
+      '    # 私信 WebSocket 精确路径反代 Gateway（升级协议头；私有桶绝不经过本入口）' \
+      '    location = /api/v1/interaction/dm/ws {' \
+      '        access_log /var/log/nginx/access.log dm_ws_safe;' \
+      '' \
       '        proxy_pass http://gateway.blog:8080;' \
-      '        proxy_set_header Host $host;' \
+      '        proxy_http_version 1.1;' \
+      '        proxy_set_header Upgrade $http_upgrade;' \
+      '        proxy_set_header Connection "upgrade";' \
+      '        proxy_set_header Host $http_host;' \
+      '        proxy_set_header Origin $http_origin;' \
       '        proxy_set_header X-Real-IP $remote_addr;' \
       '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+      '        proxy_set_header X-Forwarded-Proto $scheme;' \
+      '' \
+      '        proxy_read_timeout 75s;' \
+      '        proxy_send_timeout 75s;' \
+      '        proxy_buffering off;' \
+      '    }' \
+      '' \
+      '    # /api 反向代理到 Gateway（K8s 集群内 DNS；其他环境按需修改）' \
+      '    location /api/ {' \
+      '        access_log /var/log/nginx/access.log dm_ws_safe;' \
+      '' \
+      '        proxy_pass http://gateway.blog:8080;' \
+      '        proxy_set_header Host $http_host;' \
+      '        proxy_set_header X-Real-IP $remote_addr;' \
+      '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+      '        proxy_set_header X-Forwarded-Proto $scheme;' \
       '    }' \
       '' \
       '    # /blog-media 只读反向代理到 MinIO 公开桶（仅允许 GET/HEAD）' \

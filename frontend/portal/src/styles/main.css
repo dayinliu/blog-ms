@@ -119,7 +119,29 @@ body {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 14px;
+}
+
+.dm-header-badge,
+.bell-header-badge {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.dm-header-badge {
+  margin-right: 4px;
+}
+
+.dm-header-badge .el-badge__content.is-fixed,
+.bell-header-badge .el-badge__content.is-fixed {
+  top: 2px;
+  right: 4px;
+  height: 16px;
+  line-height: 16px;
+  min-width: 16px;
+  padding: 0 4px;
+  font-size: 10px;
+  transform: translate(45%, -35%);
 }
 
 .bell-btn {
@@ -789,8 +811,10 @@ button { font-family: inherit; }
 }
 @media (max-width: 560px) {
   .portal-container,.portal-header__inner { padding-inline: 12px; }
-  .header-actions { gap: 4px; }
-  .header-actions .el-button,.header-actions .write-btn { padding: 6px 8px; height: 32px; font-size: 13px; }
+  .header-actions { gap: 10px; }
+  .dm-header-badge { margin-right: 6px; }
+  .bell-header-badge { margin-right: 2px; }
+  .header-actions .el-button,.header-actions .write-btn { padding: 6px 8px; height: 32px; font-size: 13px; gap: 4px; }
   .portal-nav { gap: 0; }
   .portal-search-box .el-input__wrapper { padding: 0 8px; }
   .portal-search-box input { font-size: 12px; }

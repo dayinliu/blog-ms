@@ -21,14 +21,20 @@ const profileLoading = ref(true)
 const notFound = ref(false)
 
 const followed = computed(() => Boolean(profile.value?.followed))
+const rawUserId = computed(() => String(route.params.id ?? '').trim())
 const isSelf = computed(
-  () => auth.isLoggedIn && auth.user?.id != null && Number(auth.user.id) === userId.value
+  () => auth.isLoggedIn && auth.user?.id != null && String(auth.user.id) === rawUserId.value
 )
 
 const userId = computed(() => {
   const n = Number(route.params.id)
   return Number.isInteger(n) && n > 0 ? n : null
 })
+
+function sendPrivateMessage() {
+  if (!rawUserId.value) return
+  router.push({ path: '/messages', query: { peerId: rawUserId.value } })
+}
 
 const displayName = computed(
   () => profile.value?.nickname || profile.value?.username || '用户'
@@ -186,12 +192,14 @@ const TAB_EMPTY_HINT = {
                 <el-button plain round @click="goSettings">编辑资料</el-button>
                 <el-button type="primary" round @click="goCreator">创作者中心</el-button>
               </template>
-              <FollowButton
-                v-else
-                :target-user-id="userId"
-                :followed="followed"
-                @change="onFollowChange"
-              />
+              <template v-else>
+                <FollowButton
+                  :target-user-id="userId"
+                  :followed="followed"
+                  @change="onFollowChange"
+                />
+                <el-button plain round @click="sendPrivateMessage">发私信</el-button>
+              </template>
             </div>
           </div>
 

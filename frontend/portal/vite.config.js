@@ -12,6 +12,18 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    host: true
+    host: true,
+    proxy: {
+      '^/api/v1/interaction/dm/ws$': {
+        target: 'ws://localhost:8080',
+        ws: true,
+        changeOrigin: false
+      },
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: false,
+        ws: false
+      }
+    }
   }
 })

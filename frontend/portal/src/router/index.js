@@ -27,6 +27,18 @@ const routes = [
     meta: { title: '消息通知', requiresAuth: true }
   },
   {
+    path: '/messages',
+    name: 'messages',
+    component: () => import('@/views/Messages.vue'),
+    meta: { title: '私信', requiresAuth: true }
+  },
+  {
+    path: '/messages/:conversationId',
+    name: 'message-detail',
+    component: () => import('@/views/Messages.vue'),
+    meta: { title: '私信会话', requiresAuth: true }
+  },
+  {
     path: '/creator',
     name: 'creator-center',
     component: () => import('@/views/creator/CreatorCenter.vue'),

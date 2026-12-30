@@ -17,7 +17,7 @@ public class ContentReport {
 
     private Long reporterId;
 
-    /** ARTICLE / COMMENT。 */
+    /** ARTICLE / COMMENT / MESSAGE。 */
     private String targetType;
 
     private Long targetId;
