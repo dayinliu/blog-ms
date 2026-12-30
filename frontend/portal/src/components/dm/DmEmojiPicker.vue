@@ -1,8 +1,8 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ClickOutside as vClickOutside } from 'element-plus'
 import { Close } from '@element-plus/icons-vue'
-import { DM_EMOJIS, DM_STICKERS } from '@/utils/dmEmoji'
+import { DM_EMOJIS, DM_STICKER_PACKS } from '@/utils/dmEmoji'
 
 const props = defineProps({
   disabled: Boolean,
@@ -12,6 +12,32 @@ const emit = defineEmits(['insert', 'send-sticker'])
 const open = ref(false)
 const stickers = ref(false)
 const trigger = ref(null)
+const PACK_STORAGE_KEY = 'dm_sticker_pack'
+
+function savedPackId() {
+  try {
+    const saved = sessionStorage.getItem(PACK_STORAGE_KEY)
+    if (DM_STICKER_PACKS.some(pack => pack.id === saved)) return saved
+  } catch {
+    // 非浏览器或禁用存储时回退默认系列
+  }
+  return DM_STICKER_PACKS[0].id
+}
+
+const activePackId = ref(savedPackId())
+const activePack = computed(() =>
+  DM_STICKER_PACKS.find(pack => pack.id === activePackId.value) || DM_STICKER_PACKS[0]
+)
+
+function selectPack(id) {
+  if (!DM_STICKER_PACKS.some(pack => pack.id === id)) return
+  activePackId.value = id
+  try {
+    sessionStorage.setItem(PACK_STORAGE_KEY, id)
+  } catch {
+    // 存储不可用时仅保留内存状态
+  }
+}
 
 function close() {
   open.value = false
@@ -50,7 +76,7 @@ defineExpose({ close })
       </svg>
     </button>
 
-    <section v-if="open" class="dm-picker__panel" aria-label="表情面板">
+    <section v-if="open" class="dm-picker__panel" :class="{ 'dm-picker__panel--stickers': stickers }" aria-label="表情面板">
       <div class="dm-picker__tabs">
         <button type="button" :aria-pressed="!stickers" @click="stickers = false">表情</button>
         <button type="button" :aria-pressed="stickers" @click="stickers = true">表情包</button>
@@ -69,12 +95,23 @@ defineExpose({ close })
         >{{ emoji }}</button>
       </div>
       <template v-else>
+        <div class="dm-picker__packs" role="group" aria-label="表情包系列">
+          <button
+            v-for="pack in DM_STICKER_PACKS"
+            :key="pack.id"
+            type="button"
+            :aria-label="'切换表情包：' + pack.name"
+            :title="pack.name"
+            :aria-pressed="activePackId === pack.id"
+            @click="selectPack(pack.id)"
+          ><img :src="pack.coverUrl" :alt="pack.name" draggable="false" /></button>
+        </div>
         <p class="dm-picker__hint" role="status">
-          {{ canImage ? '糯米猫 · 点按直接发送' : '对方回复或关注你后可发送表情包' }}
+          {{ canImage ? activePack.name + ' · 点按直接发送' : '对方回复或关注你后可发送表情包' }}
         </p>
         <div class="dm-picker__grid dm-picker__stickers">
           <button
-            v-for="{ id, label, url } in DM_STICKERS"
+            v-for="{ id, label, url } in activePack.stickers"
             :key="id"
             type="button"
             :disabled="!canImage"
@@ -173,20 +210,61 @@ defineExpose({ close })
   font: 25px/1 "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
 }
 
+.dm-picker__panel--stickers {
+  max-height: min(430px, 56dvh, 100cqh - 200px);
+}
+
+.dm-picker__packs {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 12px 0;
+}
+
+.dm-picker__packs button {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 48px;
+  aspect-ratio: 1 / 1;
+  border: 1px solid #dce8e5;
+}
+
+.dm-picker__packs button[aria-pressed="true"] {
+  border-color: var(--el-color-primary, #0d9488);
+  box-shadow: 0 0 0 1px var(--el-color-primary, #0d9488);
+}
+
+.dm-picker__packs img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  box-sizing: border-box;
+  padding: 2px;
+}
+
 .dm-picker__hint {
-  margin: 10px 0 0 16px;
+  margin: 8px 12px 0;
   font-size: 12px;
+  line-height: 1.4;
   color: var(--portal-text-muted, #6a7c79);
 }
 
 .dm-picker__stickers {
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
 }
 
+.dm-picker__stickers button {
+  min-width: 0;
+}
+
 .dm-picker__stickers img {
-  width: min(80px, 21vw);
+  width: min(76px, 20vw);
   max-width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
   padding: 2px;
+  box-sizing: border-box;
 }
 </style>
