@@ -33,6 +33,10 @@ blog:
     # HS256 密钥，必须通过 JWT_SECRET 注入 32+ 字符（不提供弱默认值）
     secret: ${JWT_SECRET}
     ttl-minutes: ${JWT_TTL_MINUTES:1440}
+  bootstrap-admin:
+    # 默认管理员引导（仅留存服务器本地 .env，严禁提交到 Git；密码留空则跳过）
+    username: ${BOOTSTRAP_ADMIN_USERNAME:admin}
+    password: ${BOOTSTRAP_ADMIN_PASSWORD:${ADMIN_PASSWORD:}}
 
 management:
   endpoints:
