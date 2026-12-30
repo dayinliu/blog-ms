@@ -152,7 +152,7 @@ describe('导航高亮 activeNav 映射行为', () => {
   })
 
   it('其余页面不高亮任何导航项', () => {
-    for (const p of ['/search', '/login', '/register', '/user/9', '/me', '/notifications']) {
+    for (const p of ['/search', '/login', '/register', '/user/9', '/me', '/notifications', '/messages', '/messages/1001']) {
       assert.equal(activeNavOf({ path: p }), '', `路径 ${p} 不应高亮导航`)
     }
   })
@@ -209,6 +209,13 @@ describe('顶栏交互保留（App.vue）', () => {
     mustMatch(/command === 'logout'/, appVue, 'logout 命令')
   })
 
+  it('私信入口位于操作区，未读徽标封顶 99 且登出/卸载重置', () => {
+    mustMatch(/@click="router\.push\('\/messages'\)"/, appTemplate, '私信入口跳转 /messages')
+    mustMatch(/:value="dmStore\.unread"/, appTemplate, '私信徽标绑定未读数')
+    mustMatch(/:hidden="dmStore\.unread <= 0"/, appTemplate, '无私信未读时隐藏徽标')
+    assert.match(appVue, /dmStore\.reset\(\)/, '登出/卸载清理私信连接与状态')
+  })
+
   it('退出登录清空会话并停止轮询；仅在受保护页时跳登录页', () => {
     const logout = mustMatch(
       /if \(command === 'logout'\) \{([\s\S]*?)\n  \}/,
@@ -234,8 +241,8 @@ describe('顶栏交互保留（App.vue）', () => {
 })
 
 describe('路由表完整性（router/index.js）', () => {
-  it('全部 13 条路由可解析', () => {
-    assert.equal(routes.length, 13, '路由表应有 13 条（12 个业务路由 + catch-all）')
+  it('全部 15 条路由可解析', () => {
+    assert.equal(routes.length, 15, '路由表应有 15 条（14 个业务路由 + catch-all）')
   })
 
   it('导航三项目标路由均已注册', () => {
@@ -251,7 +258,7 @@ describe('路由表完整性（router/index.js）', () => {
     }
   })
 
-  it('十个内页 + 首页的视图文件齐备', () => {
+  it('十一个内页 + 首页的视图文件齐备', () => {
     const views = [
       'views/Home.vue',
       'views/ArticleDetail.vue',
@@ -261,6 +268,7 @@ describe('路由表完整性（router/index.js）', () => {
       'views/Register.vue',
       'views/UserProfile.vue',
       'views/Notifications.vue',
+      'views/Messages.vue',
       'views/Me.vue',
       'views/creator/CreatorCenter.vue',
       'views/creator/ArticleEditor.vue'
@@ -270,10 +278,10 @@ describe('路由表完整性（router/index.js）', () => {
     }
   })
 
-  it('受保护路由集合恰好为 通知/创作者中心/编辑器(新+编)/设置', () => {
+  it('受保护路由集合恰好为 通知/私信(列表+详情)/创作者中心/编辑器(新+编)/设置', () => {
     assert.deepEqual(
       routes.filter((r) => r.requiresAuth).map((r) => r.path).sort(),
-      ['/creator', '/creator/editor', '/creator/editor/:id', '/me', '/notifications']
+      ['/creator', '/creator/editor', '/creator/editor/:id', '/me', '/messages', '/messages/:conversationId', '/notifications']
     )
   })
 
@@ -394,6 +402,7 @@ describe('内页统一层次（views）', () => {
     'views/Search.vue',
     'views/UserProfile.vue',
     'views/Notifications.vue',
+    'views/Messages.vue',
     'views/Me.vue',
     'views/creator/CreatorCenter.vue',
     'views/creator/ArticleEditor.vue',

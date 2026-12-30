@@ -56,6 +56,13 @@ spring:
           uri: lb://admin-service
           predicates:
             - Path=/api/v1/admin/**
+        - id: interaction-dm-ws
+          order: -10
+          uri: lb:ws://interaction-service
+          predicates:
+            - Path=/api/v1/interaction/dm/ws
+            - Method=GET
+            - Header=Upgrade, (?i)websocket
         - id: interaction-route
           uri: lb://interaction-service
           predicates:
@@ -71,6 +78,18 @@ blog:
   jwt:
     # 生产/运行期必须通过 JWT_SECRET 注入不少于 32 字节密钥，不提供弱默认值
     secret: ${JWT_SECRET}
+  internal:
+    # 内部服务间共享认证令牌（生产通过环境变量 INTERNAL_SERVICE_TOKEN 覆盖；严禁日志输出）
+    service-token: ${INTERNAL_SERVICE_TOKEN:blog-ms-local-internal-token-change-in-prod}
+  dm:
+    ws:
+      # 仅当请求 Host 命中该集合时才允许走同源推导，防止伪造 Host 头绕过 Origin 白名单
+      trusted-hosts: ${DM_WS_TRUSTED_HOSTS:localhost,127.0.0.1,[::1]}
+
+dm:
+  ws:
+    # DM WS 允许来源（精确匹配）；同源（仅受信任 Host）允许。生产只通过环境变量注入。
+    allowed-origins: ${DM_WS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
 
 logging:
   level:

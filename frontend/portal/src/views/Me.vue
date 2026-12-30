@@ -6,6 +6,7 @@ import { getMe, updateMe } from '@/api/user'
 import { formatDateTime } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 import ImageUploader from '@/components/ImageUploader.vue'
+import PrivacyPanel from '@/components/dm/PrivacyPanel.vue'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -132,6 +133,10 @@ onMounted(() => {
               <span>创作者中心</span>
               <span class="me-link__arrow">→</span>
             </button>
+            <button class="me-link" type="button" @click="router.push('/messages')">
+              <span>我的私信</span>
+              <span class="me-link__arrow">→</span>
+            </button>
             <button class="me-link" type="button" @click="router.push('/notifications')">
               <span>消息通知</span>
               <span class="me-link__arrow">→</span>
@@ -140,47 +145,61 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- 右：资料编辑 -->
-      <section class="yx-card me-form">
-        <header class="yx-card__header">
-          <h3 class="yx-card__title">个人设置</h3>
-        </header>
+      <!-- 右：资料编辑 + 私信与黑名单 -->
+      <div class="me-main">
+        <section class="yx-card me-form">
+          <header class="yx-card__header">
+            <h3 class="yx-card__title">个人设置</h3>
+          </header>
 
-        <div v-loading="profileLoading" class="me-form__body">
-          <el-form
-            ref="profileFormRef"
-            :model="profileForm"
-            :rules="profileRules"
-            label-position="top"
-          >
-            <el-form-item label="头像">
-              <ImageUploader
-                v-model="profileForm.avatarUrl"
-                shape="circle"
-                :width="88"
-                :height="88"
-                tip="点击上传头像（jpg/png/webp/gif，≤5MB）"
-              />
-            </el-form-item>
-            <el-form-item label="昵称" prop="nickname">
-              <el-input v-model="profileForm.nickname" placeholder="展示昵称" maxlength="20" />
-            </el-form-item>
-            <el-form-item label="个人简介" prop="bio">
-              <el-input
-                v-model="profileForm.bio"
-                type="textarea"
-                :rows="4"
-                maxlength="200"
-                show-word-limit
-                placeholder="介绍一下自己吧"
-              />
-            </el-form-item>
-            <el-form-item>
-              <el-button type="primary" round :loading="saving" @click="saveProfile">保存资料</el-button>
-            </el-form-item>
-          </el-form>
-        </div>
-      </section>
+          <div v-loading="profileLoading" class="me-form__body">
+            <el-form
+              ref="profileFormRef"
+              :model="profileForm"
+              :rules="profileRules"
+              label-position="top"
+            >
+              <el-form-item label="头像">
+                <ImageUploader
+                  v-model="profileForm.avatarUrl"
+                  shape="circle"
+                  :width="88"
+                  :height="88"
+                  tip="点击上传头像（jpg/png/webp/gif，≤5MB）"
+                />
+              </el-form-item>
+              <el-form-item label="昵称" prop="nickname">
+                <el-input v-model="profileForm.nickname" placeholder="展示昵称" maxlength="20" />
+              </el-form-item>
+              <el-form-item label="个人简介" prop="bio">
+                <el-input
+                  v-model="profileForm.bio"
+                  type="textarea"
+                  :rows="4"
+                  maxlength="200"
+                  show-word-limit
+                  placeholder="介绍一下自己吧"
+                />
+              </el-form-item>
+              <el-form-item>
+                <el-button type="primary" round :loading="saving" @click="saveProfile">保存资料</el-button>
+              </el-form-item>
+            </el-form>
+          </div>
+        </section>
+
+        <section class="yx-card me-privacy">
+          <header class="yx-card__header">
+            <h3 class="yx-card__title">私信与黑名单</h3>
+            <el-button link type="primary" size="small" @click="router.push('/messages')">
+              进入私信中心
+            </el-button>
+          </header>
+          <div class="me-form__body">
+            <PrivacyPanel />
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 </template>
@@ -229,8 +248,16 @@ onMounted(() => {
   padding: 22px;
 }
 
-.me-form {
+.me-main {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.me-form {
+  width: 100%;
   min-width: 0;
 }
 
@@ -323,7 +350,8 @@ onMounted(() => {
   .me-layout {
     flex-direction: column;
   }
-  .me-side {
+  .me-side,
+  .me-main {
     width: 100%;
   }
 }

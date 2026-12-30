@@ -2,15 +2,17 @@
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Search, Bell, EditPen, Aim, UserFilled, Setting } from '@element-plus/icons-vue'
+import { Search, Bell, ChatLineRound, EditPen, Aim, UserFilled, Setting } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useNotificationStore } from '@/stores/notification'
+import { useDmStore } from '@/stores/dm'
 import { suggest } from '@/api/search'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const notificationStore = useNotificationStore()
+const dmStore = useDmStore()
 
 const keyword = ref('')
 const suggestions = ref([])
@@ -66,6 +68,7 @@ function onUserCommand(command) {
     auth.logout()
     stopPolling()
     notificationStore.reset()
+    dmStore.reset()
     ElMessage.success('已退出登录')
     if (route.meta.requiresAuth) {
       router.push('/login')
@@ -98,17 +101,31 @@ watch(
   (loggedIn) => {
     if (loggedIn) {
       startPolling()
+      dmStore.start()
     } else {
       stopPolling()
       notificationStore.reset()
+      dmStore.reset()
     }
   },
   { immediate: true }
 )
 
+watch(
+  () => [auth.user?.id, auth.token],
+  ([newUid, newToken], [oldUid, oldToken]) => {
+    if (!auth.isLoggedIn || !newToken) return
+    if (oldToken && (newToken !== oldToken || String(newUid ?? '') !== String(oldUid ?? ''))) {
+      dmStore.reset()
+      dmStore.start()
+    }
+  }
+)
+
 onUnmounted(() => {
   clearTimeout(suggestTimer)
   stopPolling()
+  dmStore.reset()
 })
 
 const activeNav = computed(() => {
@@ -157,18 +174,42 @@ const activeNav = computed(() => {
       </el-autocomplete>
 
       <div class="header-actions">
-        <button class="write-btn" @click="writeArticle">
+        <button type="button" class="write-btn" @click="writeArticle">
           <el-icon><EditPen /></el-icon>
           写文章
         </button>
 
         <template v-if="auth.isLoggedIn">
           <el-badge
+            class="dm-header-badge"
+            :value="dmStore.unread"
+            :hidden="dmStore.unread <= 0"
+            :max="99"
+          >
+            <button
+              type="button"
+              class="bell-btn dm-entry-btn"
+              title="私信"
+              aria-label="私信"
+              @click="router.push('/messages')"
+            >
+              <el-icon><ChatLineRound /></el-icon>
+            </button>
+          </el-badge>
+
+          <el-badge
+            class="bell-header-badge"
             :value="notificationStore.unread"
             :hidden="notificationStore.unread <= 0"
             :max="99"
           >
-            <button class="bell-btn" title="消息通知" @click="router.push('/notifications')">
+            <button
+              type="button"
+              class="bell-btn"
+              title="消息通知"
+              aria-label="通知"
+              @click="router.push('/notifications')"
+            >
               <el-icon><Bell /></el-icon>
             </button>
           </el-badge>

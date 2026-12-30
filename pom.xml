@@ -133,4 +133,42 @@
             </plugins>
         </pluginManagement>
     </build>
+
+    <profiles>
+        <!-- 私信模块 JaCoCo 覆盖率独立 profile（不覆盖既有 Surefire 参数） -->
+        <profile>
+            <id>dm-coverage</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.jacoco</groupId>
+                        <artifactId>jacoco-maven-plugin</artifactId>
+                        <version>0.8.12</version>
+                        <executions>
+                            <execution>
+                                <id>dm-prepare-agent</id>
+                                <goals>
+                                    <goal>prepare-agent</goal>
+                                </goals>
+                            </execution>
+                            <execution>
+                                <id>dm-report</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>report</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <excludes>
+                                <exclude>**/dto/*</exclude>
+                                <exclude>**/entity/*</exclude>
+                                <exclude>**/mapper/*</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

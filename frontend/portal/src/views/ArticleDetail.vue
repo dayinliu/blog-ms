@@ -239,8 +239,21 @@ function gotoComments() {
   commentAnchor.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
 }
 
+const isAuthorSelf = computed(
+  () =>
+    auth.isLoggedIn &&
+    auth.user?.id != null &&
+    article.value?.authorId != null &&
+    String(auth.user.id) === String(article.value.authorId)
+)
+
 function goAuthorPage() {
   if (article.value?.authorId) router.push(`/user/${article.value.authorId}`)
+}
+
+function sendMessageToAuthor() {
+  if (!article.value?.authorId) return
+  router.push({ path: '/messages', query: { peerId: String(article.value.authorId) } })
 }
 
 /* ---- 加载与路由切换 ---- */
@@ -534,6 +547,13 @@ watch(
                   class="author-card__follow"
                   @change="onAuthorFollowChange"
                 />
+                <el-button
+                  v-if="article.authorId && !isAuthorSelf"
+                  plain
+                  round
+                  class="author-card__dm"
+                  @click="sendMessageToAuthor"
+                >发私信</el-button>
                 <el-button plain round class="author-card__home" @click="goAuthorPage">进主页</el-button>
               </div>
             </div>
@@ -890,13 +910,18 @@ watch(
 .author-card__actions {
   margin-top: 14px;
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .author-card__actions :deep(.el-button) {
-  flex: 1;
+  flex: 1 1 calc(50% - 4px);
   margin-left: 0;
   min-width: 0;
+}
+
+.author-card__home {
+  flex: 1 1 100%;
 }
 
 /* ---- 响应式：全局 900px 断点折叠三栏；互动条转横排保证交互可达 ---- */

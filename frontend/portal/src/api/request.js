@@ -47,22 +47,41 @@ request.interceptors.response.use(
         goLogin()
         return Promise.reject(new Error(body.message || 'Unauthorized'))
       }
+      const err = new Error(body.message || 'Request failed')
+      err.bizCode = body.code
       ElMessage.error(body.message || '请求失败')
-      return Promise.reject(new Error(body.message || 'Request failed'))
+      return Promise.reject(err)
     }
     return body.data
   },
   (error) => {
     // HTTP 层错误
     const status = error.response?.status
+    const data = error.response?.data
+    const bizCode = data?.code
     if (status === 401) {
       clearAuth()
       ElMessage.error('登录已失效，请重新登录')
       goLogin()
+    } else if (status === 429) {
+      const retryRaw = error.response?.headers?.['retry-after'] ?? error.response?.headers?.['Retry-After']
+      const retrySec = retryRaw !== undefined && /^\d+$/.test(String(retryRaw).trim())
+        ? Number(String(retryRaw).trim())
+        : null
+      const baseMsg = data?.message || (bizCode === 40901 ? '发送过于频繁，请稍后再试' : '请求过于频繁，请稍后再试')
+      const msg = retrySec != null && retrySec > 0 && !baseMsg.includes('秒')
+        ? `${baseMsg}（请 ${retrySec} 秒后重试）`
+        : baseMsg
+      error.bizCode = bizCode
+      error.retryAfter = retrySec
+      ElMessage.warning(msg)
     } else {
       const msg =
-        error.response?.data?.message ||
+        data?.message ||
         (status ? `请求失败（HTTP ${status}）` : '网络异常，请检查后端服务是否可用')
+      if (bizCode !== undefined) {
+        error.bizCode = bizCode
+      }
       ElMessage.error(msg)
     }
     return Promise.reject(error)
