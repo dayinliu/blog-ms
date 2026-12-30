@@ -20,6 +20,8 @@ import {
   unblockUser,
   uploadDmImage
 } from '@/api/dm'
+import { loadDmSticker } from '@/utils/dmEmoji'
+import { getToken } from '@/api/request'
 import { getPublicUser } from '@/api/user'
 import { useAuthStore } from '@/stores/auth'
 import { useDmStore } from '@/stores/dm'
@@ -350,6 +352,7 @@ async function openConversationById(rawConvId) {
 
   saveCurrentDraft()
   const seq = ++threadSeq
+  activePermission.value = { canText: false, canImage: false, reason: null, unlocked: false }
   activeConversationId.value = convId
   activeConversation.value = conversations.value.find((c) => String(c.conversationId) === convId) || null
   activePeerId.value = activeConversation.value?.peerId ? String(activeConversation.value.peerId) : ''
@@ -619,6 +622,13 @@ function removePending(clientMsgId) {
   pendingMessages.value = pendingMessages.value.filter((p) => p.clientMsgId !== clientMsgId)
 }
 
+// 请求拦截器从 localStorage 读取凭据，其他标签页可能已切换账号。
+function isCurrentSession() {
+  if (auth.token && auth.token === getToken()) return true
+  ElMessage.warning('登录状态已变化，请刷新页面后重试')
+  return false
+}
+
 async function executeSend(attempt) {
   const seq = threadSeq
   const targetConvId = activeConversationId.value
@@ -634,6 +644,11 @@ async function executeSend(attempt) {
   await threadRef.value?.scrollToBottom('smooth')
 
   try {
+    if (!isStillActive()) return
+    if (!isCurrentSession()) {
+      removePending(attempt.clientMsgId)
+      return
+    }
     const sent = await sendMessage({
       peerId: attempt.peerId,
       clientMsgId: attempt.clientMsgId,
@@ -714,18 +729,28 @@ async function onSendText(rawText) {
   await executeSend(attempt)
 }
 
-async function onSendImageFile(file) {
+async function onSendSticker(id) {
+  if (!activePermission.value.canImage) return
   if (!activePeerId.value || sending.value || uploading.value || pendingRetry.value) return
   const seq = threadSeq
   const peerId = activePeerId.value
   const isStillActive = () => seq === threadSeq
   uploading.value = true
   try {
+    let file
+    try {
+      file = await loadDmSticker(id)
+    } catch {
+      if (isStillActive()) ElMessage.error('表情包加载失败，请重试')
+      return
+    }
+    if (!isStillActive() || !activePermission.value.canImage || !isCurrentSession()) return
     const uploaded = await uploadDmImage(file, peerId)
-    if (!isStillActive()) return
+    if (!isStillActive() || !activePermission.value.canImage || !isCurrentSession()) return
     const mediaId = uploaded?.mediaId != null ? String(uploaded.mediaId) : ''
     if (!mediaId) {
-      throw new Error('图片上传返回缺少媒体标识')
+      ElMessage.error('表情包上传失败，请重试')
+      return
     }
     uploading.value = false
     await executeSend({
@@ -997,6 +1022,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  threadSeq += 1
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', updateViewport)
   }
@@ -1062,7 +1088,7 @@ onBeforeUnmount(() => {
           :pending-retry="pendingRetry"
           :is-mobile="isMobile"
           @send-text="onSendText"
-          @send-image-file="onSendImageFile"
+          @send-sticker="onSendSticker"
           @retry="onRetrySend"
           @discard-retry="onDiscardRetry"
         />
@@ -1098,6 +1124,7 @@ onBeforeUnmount(() => {
 }
 
 .dm-shell__detail {
+  container-type: size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1113,9 +1140,11 @@ onBeforeUnmount(() => {
     min-height: 460px;
     border-radius: 12px;
   }
+}
 
+@media (max-width: 359px) {
   .dm-shell.is-mobile-detail {
-    height: calc(100dvh - 108px);
+    height: calc(100dvh - 164px);
   }
 }
 </style>

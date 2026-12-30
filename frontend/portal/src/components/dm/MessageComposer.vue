@@ -1,8 +1,10 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Picture, Promotion, RefreshRight, Close } from '@element-plus/icons-vue'
-import { countCodePoints, DM_MAX_TEXT_LENGTH, validateDmImageFile } from '@/utils/dm'
+import { Promotion, RefreshRight, Close } from '@element-plus/icons-vue'
+import { countCodePoints, DM_MAX_TEXT_LENGTH } from '@/utils/dm'
+import { insertDmEmoji } from '@/utils/dmEmoji'
+import DmEmojiPicker from './DmEmojiPicker.vue'
 
 const props = defineProps({
   peerId: { type: String, default: '' },
@@ -17,42 +19,26 @@ const props = defineProps({
   isMobile: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['update:draft', 'send-text', 'send-image-file', 'retry', 'discard-retry'])
+const emit = defineEmits(['update:draft', 'send-text', 'send-sticker', 'retry', 'discard-retry'])
 
-const fileInputRef = ref(null)
 const textareaRef = ref(null)
+const pickerRef = ref(null)
 
 const charCount = computed(() => countCodePoints(props.draft))
 const isOverLimit = computed(() => charCount.value > DM_MAX_TEXT_LENGTH)
 const canText = computed(() => Boolean(props.permission?.canText))
 const canImage = computed(() => Boolean(props.permission?.canImage))
 
-const sendDisabled = computed(
-  () =>
-    !props.peerId ||
-    !canText.value ||
-    props.sending ||
-    props.uploading ||
-    Boolean(props.pendingRetry) ||
-    !props.draft.trim() ||
-    isOverLimit.value
-)
-
-const imageDisabled = computed(
-  () =>
-    !props.peerId ||
-    !canImage.value ||
-    props.sending ||
-    props.uploading ||
-    Boolean(props.pendingRetry)
-)
+const busy = computed(() => props.sending || props.uploading || Boolean(props.pendingRetry))
+const inputDisabled = computed(() => !props.peerId || !canText.value || busy.value)
+const sendDisabled = computed(() => inputDisabled.value || !props.draft.trim() || isOverLimit.value)
 
 const restrictionBanner = computed(() => {
   if (!props.peerId) return ''
   if (props.permission?.reason) return props.permission.reason
   if (!canText.value && !canImage.value) return '当前无法向对方发送消息'
   if (canText.value && !canImage.value) {
-    return '陌生人首发阶段仅允许发送一条纯文本消息，对方回复或关注你后可解锁图片'
+    return '陌生人只能先发一条消息，可包含文字和小表情。'
   }
   return ''
 })
@@ -92,21 +78,19 @@ function onKeydown(e) {
   }
 }
 
-function triggerPickImage() {
-  if (imageDisabled.value) return
-  fileInputRef.value?.click?.()
-}
-
-function onFileChange(e) {
-  const file = e.target.files?.[0]
-  e.target.value = ''
-  if (!file) return
-  const check = validateDmImageFile(file)
-  if (!check.ok) {
-    ElMessage.warning(check.message)
+async function insertEmoji(emoji) {
+  const el = textareaRef.value
+  if (!el || inputDisabled.value) return
+  const result = insertDmEmoji(props.draft, el.selectionStart, el.selectionEnd, emoji)
+  if (!result) {
+    ElMessage.warning(`消息不能超过 ${DM_MAX_TEXT_LENGTH} 个字符`)
     return
   }
-  emit('send-image-file', file)
+  emit('update:draft', result.text)
+  await nextTick()
+  el.setSelectionRange(result.caret, result.caret)
+  if (!props.isMobile) el.focus({ preventScroll: true })
+  if (result.caret === result.text.length) el.scrollTop = el.scrollHeight
 }
 </script>
 
@@ -146,23 +130,14 @@ function onFileChange(e) {
     </div>
 
     <div class="dm-composer__row">
-      <input
-        ref="fileInputRef"
-        type="file"
-        class="dm-file-input"
-        accept="image/jpeg,image/png,image/webp,image/gif"
-        @change="onFileChange"
+      <DmEmojiPicker
+        ref="pickerRef"
+        :key="peerId"
+        :disabled="inputDisabled"
+        :can-image="canImage"
+        @insert="insertEmoji"
+        @send-sticker="emit('send-sticker', $event)"
       />
-      <button
-        type="button"
-        class="dm-composer__tool"
-        :disabled="imageDisabled"
-        :title="canImage ? '发送图片（≤5MB）' : (restrictionBanner || '当前不可发送图片')"
-        aria-label="发送图片"
-        @click="triggerPickImage"
-      >
-        <el-icon><Picture /></el-icon>
-      </button>
 
       <div class="dm-composer__input-wrap">
         <textarea
@@ -170,14 +145,15 @@ function onFileChange(e) {
           :value="draft"
           rows="1"
           class="dm-composer__textarea"
-          :disabled="!canText || sending || uploading || Boolean(pendingRetry)"
+          :disabled="inputDisabled"
           :placeholder="placeholderText"
           aria-label="私信输入框"
           @input="onInput"
           @keydown="onKeydown"
+          @keydown.esc="pickerRef?.close()"
         ></textarea>
         <div class="dm-composer__meta">
-          <span v-if="uploading" class="dm-composer__hint">图片上传中…</span>
+          <span v-if="uploading" class="dm-composer__hint">表情包发送中…</span>
           <span v-else-if="sending" class="dm-composer__hint">发送中…</span>
           <span v-else class="dm-composer__hint"></span>
           <span class="dm-composer__count" :class="{ 'is-over': isOverLimit }">
@@ -202,6 +178,7 @@ function onFileChange(e) {
 
 <style scoped>
 .dm-composer {
+  position: relative;
   flex-shrink: 0;
   border-top: 1px solid #e8eeec;
   background: #fff;
@@ -247,36 +224,6 @@ function onFileChange(e) {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-}
-
-.dm-file-input {
-  display: none;
-}
-
-.dm-composer__tool {
-  flex-shrink: 0;
-  width: 44px;
-  height: 44px;
-  border: 1px solid #e1e8e6;
-  border-radius: 10px;
-  background: #f8fbfa;
-  color: var(--portal-text-secondary, #506260);
-  font-size: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.dm-composer__tool:hover:not(:disabled) {
-  color: var(--el-color-primary);
-  border-color: var(--el-color-primary-light-5);
-  background: rgba(8, 126, 112, 0.06);
-}
-
-.dm-composer__tool:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
 }
 
 .dm-composer__input-wrap {
