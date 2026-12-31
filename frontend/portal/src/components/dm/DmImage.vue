@@ -223,7 +223,6 @@ onBeforeUnmount(() => {
   height: auto;
   object-fit: contain;
   border-radius: 10px;
-  background: #f0f4f3;
 }
 
 .dm-image__placeholder,
