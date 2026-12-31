@@ -124,6 +124,7 @@ class InteractionServiceImplFollowTest {
         dto.setNickname(nickname);
         dto.setAvatarUrl("http://img/" + id + ".png");
         dto.setBio("bio-" + id);
+        dto.setStatus("ACTIVE");
         return dto;
     }
 
@@ -203,6 +204,49 @@ class InteractionServiceImplFollowTest {
                 .isEqualTo(40401);
         verify(userFollowMapper, never()).insert(any(UserFollow.class));
         verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void follow_bannedTargetUser40301_withoutUnlockingStrangerSession() {
+        // P1-10：禁关注封禁用户，复用 DmUserValidator，返回 40301 且不解锁陌生人会话
+        loginAsUser();
+        UserInfoDTO banned = user(TARGET_ID, "alice", "Alice");
+        banned.setStatus("BANNED");
+        when(userClient.getById(TARGET_ID)).thenReturn(Result.ok(banned));
+
+        assertThatThrownBy(() -> interactionService.follow(TARGET_ID))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).getCode())
+                .isEqualTo(40301);
+        verify(userFollowMapper, never()).insert(any(UserFollow.class));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void follow_userServiceUnavailable_failsClosedWith50001() {
+        // P1-10：权威状态不可确认必须 fail-closed 50001，绝不吞并成 40401 放行或误报不存在
+        loginAsUser();
+        when(userClient.getById(TARGET_ID)).thenThrow(new RuntimeException("connect refused"));
+
+        assertThatThrownBy(() -> interactionService.follow(TARGET_ID))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).getCode())
+                .isEqualTo(50001);
+        verify(userFollowMapper, never()).insert(any(UserFollow.class));
+    }
+
+    @Test
+    void follow_unknownUserStatus_failsClosedWith50001() {
+        loginAsUser();
+        UserInfoDTO weird = user(TARGET_ID, "alice", "Alice");
+        weird.setStatus("SUSPENDED");
+        when(userClient.getById(TARGET_ID)).thenReturn(Result.ok(weird));
+
+        assertThatThrownBy(() -> interactionService.follow(TARGET_ID))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).getCode())
+                .isEqualTo(50001);
+        verify(userFollowMapper, never()).insert(any(UserFollow.class));
     }
 
     @Test

@@ -55,6 +55,27 @@ const favorited = ref(false)
 const likeCount = ref(0)
 const favoriteCount = ref(0)
 
+/** 仅 PUBLISHED 文章开放互动与评论写入（草稿/下架/违规下架/申诉复审中一律关闭） */
+const isPublished = computed(() => article.value?.status === 'PUBLISHED')
+
+/** 非发布态提示文案：说明当前状态与互动关闭原因 */
+const interactionClosedHint = computed(() => {
+  const map = {
+    DRAFT: '这是草稿，尚未发布；发布后读者才能点赞、收藏与评论',
+    OFFLINE: '文章已由作者自主下架，点赞、收藏与评论暂不可用',
+    TAKEDOWN: '文章因违规被下架，点赞、收藏与评论暂不可用',
+    PENDING_REVIEW: '文章整改申诉复审中，复审通过前互动与评论暂不可用'
+  }
+  return map[article.value?.status] || '文章未处于发布状态，互动与评论已关闭'
+})
+
+/** 非 PUBLISHED 状态下拦截互动与评论写入（配合后端 P1-5 拦截，防 IDOR） */
+function guardInteraction() {
+  if (isPublished.value) return true
+  ElMessage.warning(interactionClosedHint.value)
+  return false
+}
+
 function applyStatus(dto) {
   if (!dto) return
   liked.value = Boolean(dto.liked)
@@ -64,14 +85,17 @@ function applyStatus(dto) {
 }
 
 async function loadStatus() {
+  const seq = loadSeq
   try {
-    applyStatus(await getInteractionStatus(route.params.id))
+    const result = await getInteractionStatus(route.params.id)
+    if (seq === loadSeq) applyStatus(result)
   } catch {
     /* 游客/接口失败时保留详情返回的初始值 */
   }
 }
 
 async function toggleLike() {
+  if (!guardInteraction()) return
   if (!auth.isLoggedIn) {
     ElMessage.warning('登录后即可点赞')
     router.push({ path: '/login', query: { redirect: route.fullPath } })
@@ -85,6 +109,7 @@ async function toggleLike() {
 }
 
 async function toggleFavorite() {
+  if (!guardInteraction()) return
   if (!auth.isLoggedIn) {
     ElMessage.warning('登录后即可收藏')
     router.push({ path: '/login', query: { redirect: route.fullPath } })
@@ -129,6 +154,7 @@ function onAuthorFollowChange(followed) {
 const reportVisible = ref(false)
 
 function openReport() {
+  if (!guardInteraction()) return
   if (!auth.isLoggedIn) {
     ElMessage.warning('登录后即可提交举报')
     router.push({ path: '/login', query: { redirect: route.fullPath } })
@@ -146,19 +172,23 @@ const commentTotal = ref(0)
 const commentPage = ref(1)
 
 async function loadComments() {
+  if (!isPublished.value) return
+  const seq = loadSeq
   commentLoading.value = true
   try {
     const data = await getCommentTree(route.params.id, {
       page: commentPage.value,
       size: COMMENT_PAGE_SIZE
     })
+    if (seq !== loadSeq) return
     comments.value = data?.list || []
     commentTotal.value = Number(data?.total) || 0
   } catch {
+    if (seq !== loadSeq) return
     comments.value = []
     commentTotal.value = 0
   } finally {
-    commentLoading.value = false
+    if (seq === loadSeq) commentLoading.value = false
   }
 }
 
@@ -178,6 +208,7 @@ const content = ref('')
 const submitting = ref(false)
 
 function startReply(comment) {
+  if (!guardInteraction()) return
   if (!auth.isLoggedIn) {
     ElMessage.warning('登录后即可参与评论')
     router.push({ path: '/login', query: { redirect: route.fullPath } })
@@ -211,6 +242,7 @@ function buildReplyPayload() {
 }
 
 async function submitComment() {
+  if (!guardInteraction()) return
   const text = content.value.trim()
   if (!text) {
     ElMessage.warning('请输入评论内容')
@@ -262,6 +294,9 @@ async function load() {
   loading.value = true
   notFound.value = false
   article.value = null
+  comments.value = []
+  commentTotal.value = 0
+  commentLoading.value = false
   authorProfile.value = null
   authorFollowed.value = false
   try {
@@ -276,7 +311,10 @@ async function load() {
     if (data?.authorId) {
       loadAuthorProfile(data.authorId, seq)
     }
-    loadStatus()
+    if (isPublished.value) {
+      loadStatus()
+      loadComments()
+    }
   } catch {
     if (seq !== loadSeq) return
     article.value = null
@@ -295,7 +333,6 @@ watch(
       commentPage.value = 1
       cancelReply()
       load()
-      loadComments()
     }
   },
   { immediate: true }
@@ -307,10 +344,11 @@ watch(
     <div v-loading="loading" class="article-detail-wrap">
       <template v-if="!loading && article">
         <div class="detail-layout">
-          <!-- 左侧悬浮互动条 -->
+          <!-- 左侧悬浮互动条（非 PUBLISHED 状态隐藏点赞/收藏/举报入口） -->
           <div class="action-bar-col">
             <div class="action-bar">
               <button
+                v-if="isPublished"
                 class="action-bar__btn"
                 :class="{ 'is-liked': liked }"
                 :title="liked ? '取消点赞' : '点赞'"
@@ -320,6 +358,7 @@ watch(
                 <span class="action-count">{{ formatCount(likeCount) }}</span>
               </button>
               <button
+                v-if="isPublished"
                 class="action-bar__btn"
                 :class="{ 'is-favorited': favorited }"
                 :title="favorited ? '取消收藏' : '收藏'"
@@ -331,7 +370,7 @@ watch(
               <button class="action-bar__btn" title="查看评论" @click="gotoComments">
                 <el-icon><ChatDotRound /></el-icon>
               </button>
-              <button class="action-bar__btn" title="举报" @click="openReport">
+              <button v-if="isPublished" class="action-bar__btn" title="举报" @click="openReport">
                 <el-icon><Warning /></el-icon>
               </button>
             </div>
@@ -432,11 +471,11 @@ watch(
               <h3 class="comment-section__title">
                 <span class="comment-section__bar"></span>
                 评论
-                <span class="comment-section__count">{{ commentTotal }}</span>
+                <span v-if="isPublished" class="comment-section__count">{{ commentTotal }}</span>
               </h3>
 
               <!-- 未登录引导 -->
-              <div v-if="!auth.isLoggedIn" class="comment-login-hint">
+              <div v-if="isPublished && !auth.isLoggedIn" class="comment-login-hint">
                 <span>登录后即可发表评论、回复与举报~</span>
                 <span class="comment-login-hint__btns">
                   <RouterLink :to="{ path: '/login', query: { redirect: route.fullPath } }">
@@ -446,6 +485,12 @@ watch(
                     <el-button size="small" round plain>注册</el-button>
                   </RouterLink>
                 </span>
+              </div>
+
+              <!-- 非 PUBLISHED 状态：不开放评论写入，给出状态提示 -->
+              <div v-else-if="!isPublished" class="comment-closed-hint">
+                <el-icon><Warning /></el-icon>
+                <span>{{ interactionClosedHint }}</span>
               </div>
 
               <!-- 发表 / 回复 -->
@@ -470,7 +515,7 @@ watch(
               </div>
 
               <!-- 评论树 -->
-              <div v-loading="commentLoading" class="comment-list">
+              <div v-if="isPublished" v-loading="commentLoading" class="comment-list">
                 <template v-if="comments.length">
                   <CommentItem
                     v-for="node in comments"
@@ -488,7 +533,7 @@ watch(
                 />
               </div>
 
-              <div class="pager-wrap">
+              <div v-if="isPublished" class="pager-wrap">
                 <el-pagination
                   :current-page="commentPage"
                   :page-size="COMMENT_PAGE_SIZE"
@@ -792,6 +837,25 @@ watch(
 .comment-login-hint__btns {
   display: inline-flex;
   gap: 10px;
+}
+
+/* 非 PUBLISHED 状态的评论关闭提示 */
+.comment-closed-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 18px;
+  background: var(--yx-tint);
+  border: 1px dashed var(--yx-line);
+  border-radius: 12px;
+  color: var(--portal-text-secondary, #5b5c60);
+  font-size: 14px;
+  margin-bottom: 10px;
+}
+
+.comment-closed-hint .el-icon {
+  color: var(--el-color-warning);
+  flex-shrink: 0;
 }
 
 .comment-editor {

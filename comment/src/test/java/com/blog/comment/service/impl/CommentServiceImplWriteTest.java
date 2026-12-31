@@ -107,6 +107,13 @@ class CommentServiceImplWriteTest {
         dto.setId(id);
         dto.setTitle(title);
         dto.setAuthorId(100L);
+        dto.setStatus("PUBLISHED");
+        return dto;
+    }
+
+    private static ArticleIndexDTO article(long id, String title, String status) {
+        ArticleIndexDTO dto = article(id, title);
+        dto.setStatus(status);
         return dto;
     }
 
@@ -302,6 +309,91 @@ class CommentServiceImplWriteTest {
                 .extracting(e -> ((BizException) e).getCode())
                 .isEqualTo(40001);
         verify(commentMapper, never()).insert(any(Comment.class));
+    }
+
+    // ------------------------------------------------ P1-5 / P1-9：状态门禁
+
+    @Test
+    void create_rejectsNonPublishedArticles_with40401() {
+        loginAsUser();
+        for (String hidden : List.of("DRAFT", "OFFLINE", "TAKEDOWN", "PENDING_REVIEW")) {
+            when(articleInternalClient.getById(1L)).thenReturn(Result.ok(article(1L, "T", hidden)));
+
+            assertThatThrownBy(() -> commentService.create(request(1L, null, "hi")))
+                    .as("文章状态 %s 必须被拦截", hidden)
+                    .isInstanceOf(BizException.class)
+                    .extracting(e -> ((BizException) e).getCode())
+                    .isEqualTo(40401);
+        }
+        verify(commentMapper, never()).insert(any(Comment.class));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void create_rejectsReplyToNonApprovedParent_with40001() {
+        loginAsUser();
+        when(articleInternalClient.getById(1L)).thenReturn(Result.ok(article(1L, "T")));
+        for (String parentStatus : List.of(CommentStatus.PENDING, CommentStatus.REJECTED)) {
+            when(commentMapper.selectById(9L))
+                    .thenReturn(savedComment(9L, 1L, null, 33L, parentStatus, "hidden parent"));
+
+            assertThatThrownBy(() -> commentService.create(request(1L, 9L, "hi")))
+                    .as("父评论状态 %s 必须禁止回复", parentStatus)
+                    .isInstanceOf(BizException.class)
+                    .extracting(e -> ((BizException) e).getCode())
+                    .isEqualTo(40001);
+        }
+        verify(commentMapper, never()).insert(any(Comment.class));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    // ------------------------------------------------ P1-9：删/藏父评论级联隐藏子孙
+
+    @Test
+    void reject_cascadesHideApprovedChildren_andRecountExcludesOrphans() {
+        loginAsAdmin();
+        when(commentMapper.selectById(6L))
+                .thenReturn(savedComment(6L, 1L, null, 10L, CommentStatus.APPROVED, "spam"));
+        when(commentMapper.updateById(any(Comment.class))).thenReturn(1);
+        // 级联第一层：子评论 7（APPROVED）；第二层：无更多子级
+        when(commentMapper.selectList(any()))
+                .thenReturn(List.of(savedComment(7L, 1L, 6L, 11L, CommentStatus.APPROVED, "child")))
+                .thenReturn(List.of());
+        when(commentMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        // 级联后可见计数归零
+        when(commentMapper.selectCount(ArgumentMatchers.<Wrapper<Comment>>any())).thenReturn(0L);
+
+        commentService.reject(6L);
+
+        verify(commentMapper).update(org.mockito.ArgumentMatchers.isNull(), wrapperCaptor.capture());
+        Wrapper<Comment> cascade = wrapperCaptor.getValue();
+        assertThat(cascade.getSqlSegment()).contains("IN");
+        assertThat(paramNameValuePairs(cascade)).containsValue(7L);
+        // 事件携带级联后的最新可见计数
+        verify(eventPublisher).publish(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getCurrentArticleCommentCount()).isZero();
+    }
+
+    @Test
+    void delete_cascadesLogicalDeleteChildren_soCountsMatchTree() {
+        loginAsUser();
+        when(commentMapper.selectById(5L))
+                .thenReturn(savedComment(5L, 1L, null, USER_ID, CommentStatus.APPROVED, "hi"));
+        when(commentMapper.selectList(any()))
+                .thenReturn(List.of(savedComment(7L, 1L, 5L, 11L, CommentStatus.APPROVED, "child")))
+                .thenReturn(List.of());
+        when(commentMapper.selectCount(ArgumentMatchers.<Wrapper<Comment>>any())).thenReturn(0L);
+
+        commentService.delete(5L);
+
+        verify(commentMapper).deleteById(5L);
+        // 子孙回复一并逻辑删除
+        verify(commentMapper).delete(wrapperCaptor.capture());
+        // MP 惰性求值：先渲染 SQL 片段才会登记条件参数
+        assertThat(wrapperCaptor.getValue().getSqlSegment()).contains("IN");
+        assertThat(paramNameValuePairs(wrapperCaptor.getValue())).containsValue(7L);
+        verify(eventPublisher).publish(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getCurrentArticleCommentCount()).isZero();
     }
 
     // ------------------------------------------------------------- 审核
@@ -517,7 +609,9 @@ class CommentServiceImplWriteTest {
 
         verify(commentMapper).selectMaps(wrapperCaptor.capture());
         String segment = wrapperCaptor.getValue().getSqlSegment();
-        assertThat(segment).contains("GROUP BY article_id");
+        assertThat(segment).contains("GROUP BY article_id", "WITH RECURSIVE visible",
+                "parent_id IS NULL", "c.parent_id = v.id AND c.article_id = v.article_id",
+                "c.deleted = 0 AND c.status = 'APPROVED'");
         assertThat(paramNameValuePairs(wrapperCaptor.getValue())).containsValue(CommentStatus.APPROVED);
     }
 

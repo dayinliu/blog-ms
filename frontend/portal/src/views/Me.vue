@@ -51,7 +51,8 @@ async function saveProfile() {
   try {
     const updated = await updateMe({
       nickname: profileForm.nickname.trim(),
-      avatarUrl: profileForm.avatarUrl.trim() || undefined,
+      // 空串直接传 ""：后端按空值清空头像；传 undefined 会被忽略导致头像无法清空
+      avatarUrl: profileForm.avatarUrl.trim(),
       bio: profileForm.bio.trim()
     })
     serverUser.value = updated

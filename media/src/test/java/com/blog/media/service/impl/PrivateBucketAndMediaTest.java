@@ -274,13 +274,13 @@ class PrivateBucketAndMediaTest {
         MediaBucketInitializer init = mock(MediaBucketInitializer.class);
         PrivateObjectStorageServiceImpl svc = new PrivateObjectStorageServiceImpl(minio, props, init);
 
-        // 桶未就绪 -> 50001
-        when(init.isPrivateBucketReady()).thenReturn(false);
+        // 桶未就绪 -> 50001（P1-15：走 ensurePrivateBucketReady 按需重试入口）
+        when(init.ensurePrivateBucketReady()).thenReturn(false);
         assertThatThrownBy(() -> svc.store(new byte[]{1}, "a.png", "image/png"))
                 .isInstanceOf(BizException.class)
                 .extracting("code").isEqualTo(ErrorCode.SERVER_ERROR);
 
-        when(init.isPrivateBucketReady()).thenReturn(true);
+        when(init.ensurePrivateBucketReady()).thenReturn(true);
         // 空、SVG、伪装、超 5MiB
         assertThatThrownBy(() -> svc.store(new byte[0], "a.png", "image/png")).isInstanceOf(BizException.class);
         assertThatThrownBy(() -> svc.store(new byte[5 * 1024 * 1024 + 1], "a.png", "image/png")).isInstanceOf(BizException.class);
@@ -332,7 +332,7 @@ class PrivateBucketAndMediaTest {
         MinioProperties props = new MinioProperties();
         props.setPrivateBucket("blog-media-private");
         MediaBucketInitializer init = mock(MediaBucketInitializer.class);
-        when(init.isPrivateBucketReady()).thenReturn(true);
+        when(init.ensurePrivateBucketReady()).thenReturn(true);
         PrivateObjectStorageServiceImpl svc = new PrivateObjectStorageServiceImpl(minio, props, init);
 
         // 非法对象键（目录穿越/URL/公开桶键）

@@ -58,6 +58,9 @@ public class AdminServiceImpl implements AdminService {
 
     private static final String REPORT_STATUS_PENDING = "PENDING";
 
+    /** P1-4：处置备注长度上限（入口抢占前校验，超长直接 40001）。 */
+    static final int MAX_NOTE_LENGTH = 255;
+
     private final ArticleAdminClient articleAdminClient;
     private final ArticleInternalClient articleInternalClient;
     private final CommentAdminClient commentAdminClient;
@@ -256,9 +259,9 @@ public class AdminServiceImpl implements AdminService {
     @Override
     @SuppressWarnings("unchecked")
     public Result<ReportDTO> handleReport(Long id, Object body) {
-        UserContext.requireAdmin();
+        UserContext.UserPrincipal operator = UserContext.requireAdmin();
 
-        // 1. 解析请求体 {action, note}
+        // 1. 解析请求体 {action, note}（note 超长在抢占前拒绝，避免占用举报单租约后失败）
         if (!(body instanceof Map)) {
             throw BizException.badRequest("请求体必须为 JSON 对象 {action, note}");
         }
@@ -268,6 +271,9 @@ public class AdminServiceImpl implements AdminService {
         if (action == null || !HANDLE_ACTIONS.contains(action)) {
             throw BizException.badRequest("非法处置 action: " + action
                     + "，允许值：DISMISS/NONE/TAKEDOWN_ARTICLE/HIDE_COMMENT/BAN_USER/TAKEDOWN_AND_BAN/HIDE_AND_BAN");
+        }
+        if (note != null && note.length() > MAX_NOTE_LENGTH) {
+            throw BizException.badRequest("处置备注不能超过 " + MAX_NOTE_LENGTH + " 字符");
         }
 
         // 2. B1：先在 interaction-service 携带唯一抢占令牌原子抢占举报单（PENDING 或超时租约 PROCESSING → PROCESSING）
@@ -284,7 +290,16 @@ public class AdminServiceImpl implements AdminService {
         }
         ReportDTO report = claimResp.getData();
 
-        // 3. 按 action 联动执行幂等处罚（下游业务拒绝或异常时按令牌回退抢占，避免迟到请求误释他人租约）
+        // 3. 统一预检（执行任何下游写接口之前）：动作与目标类型匹配 + BAN 动作目标合法性，
+        //    预检失败按令牌释放抢占租约，杜绝复合动作半提交
+        try {
+            precheckAction(action, report, operator.id());
+        } catch (RuntimeException ex) {
+            releaseReportQuietly(id, claimToken);
+            throw ex;
+        }
+
+        // 4. 按 action 联动执行幂等处罚（下游业务拒绝、空响应或异常时按令牌回退抢占，避免迟到请求误释他人租约）
         String reason = note == null || note.isBlank() ? "举报核实违规" : note;
         try {
             Result<?> sideActionResult = executeSideActions(action, report, reason);
@@ -301,13 +316,14 @@ public class AdminServiceImpl implements AdminService {
             throw ex;
         }
 
-        // 4. 校验令牌一致并原子结单（PROCESSING + claimToken → RESOLVED/DISMISSED）并发 report.handled
+        // 5. 校验令牌一致并原子结单（PROCESSING + claimToken → RESOLVED/DISMISSED）并发 report.handled；
+        //    纳入异常保护：结单未确认成功时按令牌释放抢占租约（有副作用动作明确记录日志）
         Map<String, Object> handleBody = new HashMap<>();
         handleBody.put("status", "DISMISS".equals(action) ? "DISMISSED" : "RESOLVED");
         handleBody.put("handleAction", action);
         handleBody.put("handleNote", note);
         handleBody.put("claimToken", claimToken);
-        return interactionAdminClient.handleReport(id, handleBody);
+        return finalizeReport(id, claimToken, action, handleBody);
     }
 
     @Override
@@ -324,6 +340,92 @@ public class AdminServiceImpl implements AdminService {
         }
     }
 
+    /**
+     * P1-4：抢占取得举报单后、执行任何下游写接口之前的统一预检：
+     * <ol>
+     *   <li>动作与 targetType 兼容矩阵：MESSAGE 仅允许 DISMISS/BAN_USER/NONE；
+     *       ARTICLE 不允许 HIDE_COMMENT/HIDE_AND_BAN；COMMENT 不允许 TAKEDOWN_ARTICLE/TAKEDOWN_AND_BAN；</li>
+     *   <li>含 BAN 动作时：targetAuthorId 必须存在、不得为当前管理员本人、
+     *       且经 userClient.getById 确认目标用户非 ADMIN。</li>
+     * </ol>
+     * 预检失败抛 BizException（由调用方按令牌释放抢占租约），杜绝复合动作半提交。
+     */
+    private void precheckAction(String action, ReportDTO report, long operatorId) {
+        String targetType = report.getTargetType();
+        if (!actionCompatibleWithTarget(action, targetType)) {
+            throw BizException.badRequest("处置动作 " + action + " 不适用于 " + targetType
+                    + " 类型举报（ARTICLE↔TAKEDOWN_*、COMMENT↔HIDE_*、MESSAGE 仅 DISMISS/BAN_USER/NONE）");
+        }
+        if (action.contains("BAN")) {
+            Long authorId = report.getTargetAuthorId();
+            if (authorId == null) {
+                throw BizException.badRequest("举报单缺少被举报作者信息，无法执行 " + action);
+            }
+            if (authorId == operatorId) {
+                throw BizException.badRequest("不能封禁当前管理员本人");
+            }
+            Result<UserInfoDTO> targetResp;
+            try {
+                targetResp = userClient.getById(authorId);
+            } catch (Exception e) {
+                log.warn("被举报用户信息核验失败 reportId={} authorId={}: {}", report.getId(), authorId, e.getMessage());
+                throw new BizException(ErrorCode.SERVER_ERROR, "被举报用户信息核验失败，请稍后重试");
+            }
+            if (targetResp == null || targetResp.getCode() != Result.OK || targetResp.getData() == null) {
+                throw new BizException(ErrorCode.SERVER_ERROR, "被举报用户信息核验失败，请稍后重试");
+            }
+            if (com.blog.common.core.Roles.ADMIN.equals(targetResp.getData().getRole())) {
+                throw BizException.badRequest("不能封禁管理员账号");
+            }
+        }
+    }
+
+    /** 动作与举报目标类型兼容矩阵（未知 targetType 一律拒绝）。 */
+    static boolean actionCompatibleWithTarget(String action, String targetType) {
+        String type = targetType == null ? "" : targetType.toUpperCase(java.util.Locale.ROOT);
+        return switch (type) {
+            case "MESSAGE" -> "DISMISS".equals(action) || "BAN_USER".equals(action) || "NONE".equals(action);
+            case "ARTICLE" -> !"HIDE_COMMENT".equals(action) && !"HIDE_AND_BAN".equals(action);
+            case "COMMENT" -> !"TAKEDOWN_ARTICLE".equals(action) && !"TAKEDOWN_AND_BAN".equals(action);
+            default -> false;
+        };
+    }
+
+    /**
+     * P1-4：结单步骤异常保护。结单未确认成功（空响应、下游异常或非 OK 信封）时，
+     * 按 claimToken 释放抢占租约以便重试；含副作用动作（下架/隐藏/封禁）时以 ERROR 级别
+     * 明确记录“处罚已执行但结单失败”，提示人工核对，避免静默半提交。
+     */
+    private Result<ReportDTO> finalizeReport(Long id, String claimToken, String action,
+                                             Map<String, Object> handleBody) {
+        boolean hasSideEffects = !"DISMISS".equals(action) && !"NONE".equals(action);
+        Result<ReportDTO> resp;
+        try {
+            resp = interactionAdminClient.handleReport(id, handleBody);
+        } catch (RuntimeException ex) {
+            releaseAfterUncertainClosure(id, claimToken, action, hasSideEffects);
+            throw ex;
+        }
+        if (resp == null) {
+            releaseAfterUncertainClosure(id, claimToken, action, hasSideEffects);
+            throw new BizException(ErrorCode.SERVER_ERROR, "interaction-service 结单返回空响应，请重试");
+        }
+        if (resp.getCode() != Result.OK) {
+            releaseAfterUncertainClosure(id, claimToken, action, hasSideEffects);
+        }
+        return resp;
+    }
+
+    private void releaseAfterUncertainClosure(Long id, String claimToken, String action, boolean hasSideEffects) {
+        if (hasSideEffects) {
+            log.error("举报结单未确认成功但联动处罚已执行（action={}），已按令牌释放抢占租约以便重试结单，"
+                    + "请人工核对处罚结果避免重复处罚 reportId={}", action, id);
+        } else {
+            log.warn("举报结单未确认成功（action={}），已按令牌释放抢占租约 reportId={}", action, id);
+        }
+        releaseReportQuietly(id, claimToken);
+    }
+
     /** 按白名单 action 联动执行领域处罚；无需处罚（DISMISS/NONE）返回 null。 */
     private Result<?> executeSideActions(String action, ReportDTO report, String reason) {
         switch (action) {
@@ -331,7 +433,12 @@ public class AdminServiceImpl implements AdminService {
                 requireTargetType(report, "ARTICLE", action);
                 Result<ArticleDetailDTO> r = articleAdminClient.takedown(report.getTargetId(),
                         Map.of("reason", reason));
-                if (r == null || r.getCode() != Result.OK) {
+                // P1-4：空响应绝不视为成功（避免误判后跳过封禁等复合动作形成半提交）
+                if (r == null) {
+                    log.error("article-service 下架返回空响应 reportId={} targetId={}", report.getId(), report.getTargetId());
+                    throw new BizException(ErrorCode.SERVER_ERROR, "下游服务返回空响应");
+                }
+                if (r.getCode() != Result.OK) {
                     return r;
                 }
             }
@@ -341,7 +448,11 @@ public class AdminServiceImpl implements AdminService {
             case "HIDE_COMMENT", "HIDE_AND_BAN" -> {
                 requireTargetType(report, "COMMENT", action);
                 Result<Void> r = commentAdminClient.reject(report.getTargetId());
-                if (r == null || r.getCode() != Result.OK) {
+                if (r == null) {
+                    log.error("comment-service 隐藏评论返回空响应 reportId={} targetId={}", report.getId(), report.getTargetId());
+                    throw new BizException(ErrorCode.SERVER_ERROR, "下游服务返回空响应");
+                }
+                if (r.getCode() != Result.OK) {
                     return r;
                 }
             }
@@ -354,7 +465,11 @@ public class AdminServiceImpl implements AdminService {
                 }
                 Result<UserInfoDTO> r = userAdminClient.ban(report.getTargetAuthorId(),
                         Map.of("reason", reason));
-                if (r == null || r.getCode() != Result.OK) {
+                if (r == null) {
+                    log.error("user-service 封禁返回空响应 reportId={} authorId={}", report.getId(), report.getTargetAuthorId());
+                    throw new BizException(ErrorCode.SERVER_ERROR, "下游服务返回空响应");
+                }
+                if (r.getCode() != Result.OK) {
                     return r;
                 }
             }

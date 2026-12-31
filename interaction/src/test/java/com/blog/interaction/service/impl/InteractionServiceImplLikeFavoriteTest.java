@@ -114,6 +114,13 @@ class InteractionServiceImplLikeFavoriteTest {
         dto.setId(id);
         dto.setAuthorId(authorId);
         dto.setTitle(title);
+        dto.setStatus("PUBLISHED");
+        return dto;
+    }
+
+    private static ArticleIndexDTO article(long id, long authorId, String title, String status) {
+        ArticleIndexDTO dto = article(id, authorId, title);
+        dto.setStatus(status);
         return dto;
     }
 
@@ -209,6 +216,60 @@ class InteractionServiceImplLikeFavoriteTest {
                 .extracting(e -> ((BizException) e).getCode())
                 .isEqualTo(40401);
         verify(articleLikeMapper, never()).insert(any(ArticleLike.class));
+    }
+
+    @Test
+    void like_nonPublishedArticleBlocked_with40401() {
+        // P1-5：非 PUBLISHED 文章全链路拦截写入互动，防 IDOR/存在性探测
+        loginAsUser();
+        for (String hidden : List.of("DRAFT", "OFFLINE", "TAKEDOWN", "PENDING_REVIEW")) {
+            when(articleInternalClient.getById(ARTICLE_ID))
+                    .thenReturn(Result.ok(article(ARTICLE_ID, AUTHOR_ID, "Hello", hidden)));
+
+            assertThatThrownBy(() -> interactionService.likeArticle(ARTICLE_ID))
+                    .as("文章状态 %s 必须禁止点赞", hidden)
+                    .isInstanceOf(BizException.class)
+                    .extracting(e -> ((BizException) e).getCode())
+                    .isEqualTo(40401);
+        }
+        verify(articleLikeMapper, never()).insert(any(ArticleLike.class));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void favorite_nonPublishedArticleBlocked_with40401() {
+        loginAsUser();
+        when(articleInternalClient.getById(ARTICLE_ID))
+                .thenReturn(Result.ok(article(ARTICLE_ID, AUTHOR_ID, "Hello", "TAKEDOWN")));
+
+        assertThatThrownBy(() -> interactionService.favoriteArticle(ARTICLE_ID))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).getCode())
+                .isEqualTo(40401);
+        verify(articleFavoriteMapper, never()).insert(any(ArticleFavorite.class));
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void unlike_stillAllowedForNonPublishedArticle_historyInteractionCleanup() {
+        // 取消互动保持允许：文章下架/删除后仍应可移除历史点赞
+        loginAsUser();
+        ArticleLike existing = new ArticleLike();
+        existing.setUserId(USER_ID);
+        existing.setArticleId(ARTICLE_ID);
+        existing.setAuthorId(AUTHOR_ID);
+        when(articleInternalClient.getById(ARTICLE_ID))
+                .thenReturn(Result.ok(article(ARTICLE_ID, AUTHOR_ID, "Hello", "OFFLINE")));
+        when(articleLikeMapper.selectOne(any())).thenReturn(existing);
+        when(articleLikeMapper.delete(any())).thenReturn(1);
+        stubLikeCounts(0L, 0L);
+        stubFavoriteCounts(0L, 0L);
+
+        InteractionStatusDTO status = interactionService.unlikeArticle(ARTICLE_ID);
+
+        assertThat(status.getLiked()).isFalse();
+        verify(eventPublisher).publish(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getAction()).isEqualTo(InteractionEvent.Action.UNLIKED);
     }
 
     @Test

@@ -30,6 +30,7 @@ import com.blog.interaction.dm.mapper.DmMemberMapper;
 import com.blog.interaction.dm.mapper.DmMessageMapper;
 import com.blog.interaction.dm.service.DmConversationStateSupport;
 import com.blog.interaction.dm.service.DmOutboxService;
+import com.blog.interaction.dm.service.DmUserValidator;
 import com.blog.interaction.dto.FollowUserDTO;
 import com.blog.interaction.dto.ReportCreateRequest;
 import com.blog.interaction.dto.ReportHandleRequest;
@@ -108,6 +109,8 @@ public class InteractionServiceImpl implements InteractionService {
     private final CommentInternalClient commentInternalClient;
     private final UserClient userClient;
     private final InteractionEventPublisher eventPublisher;
+    /** 复用 DM 用户状态校验器（P1-10）：fail-closed 区分 40401/40301/50001，禁关注封禁用户。 */
+    private final DmUserValidator dmUserValidator;
 
     private final DmConversationMapper dmConversationMapper;
     private final DmBlockMapper dmBlockMapper;
@@ -154,6 +157,7 @@ public class InteractionServiceImpl implements InteractionService {
         this.commentInternalClient = commentInternalClient;
         this.userClient = userClient;
         this.eventPublisher = eventPublisher;
+        this.dmUserValidator = new DmUserValidator(userClient);
         this.dmConversationMapper = dmConversationMapper;
         this.dmBlockMapper = dmBlockMapper;
         this.dmMemberMapper = dmMemberMapper;
@@ -168,6 +172,7 @@ public class InteractionServiceImpl implements InteractionService {
     public InteractionStatusDTO likeArticle(Long articleId) {
         UserContext.UserPrincipal user = UserContext.require();
         ArticleIndexDTO article = loadArticleRequired(articleId);
+        requirePublishedArticle(article, "文章不存在"); // P1-5
         long authorId = authorIdOf(article);
 
         ArticleLike like = new ArticleLike();
@@ -208,6 +213,7 @@ public class InteractionServiceImpl implements InteractionService {
     public InteractionStatusDTO favoriteArticle(Long articleId) {
         UserContext.UserPrincipal user = UserContext.require();
         ArticleIndexDTO article = loadArticleRequired(articleId);
+        requirePublishedArticle(article, "文章不存在"); // P1-5
         long authorId = authorIdOf(article);
 
         ArticleFavorite favorite = new ArticleFavorite();
@@ -306,8 +312,9 @@ public class InteractionServiceImpl implements InteractionService {
         if (targetUserId == null || targetUserId == user.id()) {
             throw BizException.badRequest("不能关注自己");
         }
-        // 锁外先完成远程用户存在性校验，禁止在 DB 关系锁内执行 Feign
-        requireUserExists(targetUserId);
+        // P1-10：锁外先完成远程用户状态校验（存在且 ACTIVE，封禁 40301 / 依赖不可用 50001 fail-closed），
+        // 禁止在 DB 关系锁内执行 Feign
+        dmUserValidator.requireActive(targetUserId, "对方账号已被封禁");
 
         runInTxWithDeadlockRetry(() -> {
             // DM v1.0 §2.5.3：用户对关系锁内查双向拉黑并按精确 WAIT_B（或镜像 WAIT_A）持久化永久解锁
@@ -527,14 +534,8 @@ public class InteractionServiceImpl implements InteractionService {
         // ARTICLE / COMMENT：锁外先完成远程 Feign 快照校验，再在事务内做查重与插入
         fillTargetSnapshot(report, targetType, request.getTargetId());
         ContentReport saved = runInTxIfAvailable(() -> {
-            Long pending = contentReportMapper.selectCount(new LambdaQueryWrapper<ContentReport>()
-                    .eq(ContentReport::getReporterId, user.id())
-                    .eq(ContentReport::getTargetType, targetType)
-                    .eq(ContentReport::getTargetId, request.getTargetId())
-                    .eq(ContentReport::getStatus, STATUS_PENDING));
-            if (pending != null && pending > 0) {
-                throw BizException.conflict("该内容已有待处理的举报，请耐心等待处理结果");
-            }
+            // P1-10：与 MESSAGE 举报一致，走 FOR UPDATE 当前读查重，PENDING 与 PROCESSING 期间均拦截重复举报
+            checkNoInFlightReport(user.id(), targetType, request.getTargetId());
             report.setStatus(STATUS_PENDING);
             report.setCreatedAt(LocalDateTime.now());
             contentReportMapper.insert(report);
@@ -551,16 +552,28 @@ public class InteractionServiceImpl implements InteractionService {
         }
     }
 
-    /** 校验举报目标存在并快照作者与摘要；目标不存在抛 40401。 */
+    /** 校验举报目标存在并快照作者与摘要；目标不存在或状态不可举报抛 40401（P1-5）。 */
     private void fillTargetSnapshot(ContentReport report, String targetType, Long targetId) {
         if (TARGET_TYPE_ARTICLE.equals(targetType)) {
             ArticleIndexDTO article = loadArticleRequired(targetId);
+            requirePublishedArticle(article, "文章不存在");
             report.setTargetAuthorId(article.getAuthorId());
             report.setTargetSnippet(truncate(article.getTitle(), MAX_SNIPPET_LENGTH));
         } else {
             CommentMetaDTO comment = loadCommentRequired(targetId);
+            // 仅可举报已过审评论（防通过举报接口探测被驳回/待审评论的存在性）
+            if (!"APPROVED".equalsIgnoreCase(comment.getStatus())) {
+                throw BizException.notFound("评论不存在");
+            }
             report.setTargetAuthorId(comment.getUserId());
             report.setTargetSnippet(truncate(comment.getContentSnippet(), MAX_SNIPPET_LENGTH));
+        }
+    }
+
+    /** P1-5：非 PUBLISHED 文章按 40401 拦截写入互动，防存在性探测。 */
+    private static void requirePublishedArticle(ArticleIndexDTO article, String message) {
+        if (!"PUBLISHED".equalsIgnoreCase(article.getStatus())) {
+            throw BizException.notFound(message);
         }
     }
 
@@ -983,19 +996,6 @@ public class InteractionServiceImpl implements InteractionService {
             throw BizException.notFound("评论不存在");
         }
         return resp.getData();
-    }
-
-    /** 被关注用户必须存在（契约 40401）。 */
-    private void requireUserExists(Long userId) {
-        Result<UserInfoDTO> resp;
-        try {
-            resp = userClient.getById(userId);
-        } catch (Exception e) {
-            throw BizException.notFound("用户不存在");
-        }
-        if (resp == null || resp.getCode() != Result.OK || resp.getData() == null) {
-            throw BizException.notFound("用户不存在");
-        }
     }
 
     /** 批量取用户资料：失败/缺失降级为空 Map（资料字段为 null），绝不 500。 */

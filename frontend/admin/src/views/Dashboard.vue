@@ -59,8 +59,8 @@
             <li v-for="r in stats.recentReports || []" :key="r.id" class="pending-item">
               <div class="pending-main">
                 <div class="report-line">
-                  <el-tag :type="r.targetType === 'ARTICLE' ? 'primary' : 'warning'" size="small">
-                    {{ r.targetType === 'ARTICLE' ? '文章' : '评论' }}
+                  <el-tag :type="targetTypeTag(r.targetType)" size="small">
+                    {{ targetTypeText(r.targetType) }}
                   </el-tag>
                   <el-tag type="danger" size="small" effect="plain">
                     {{ reasonTypeText(r.reasonType) }}
@@ -172,6 +172,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getDashboard, approveComment, rejectComment } from '@/api/admin'
 import { formatCount, formatDate } from '@/utils/format'
+import { targetTypeText, targetTypeTag } from '@/utils/targetType'
 import ReportHandleDialog from '@/components/ReportHandleDialog.vue'
 
 const router = useRouter()

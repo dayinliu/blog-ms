@@ -69,6 +69,13 @@ public class Notification {
     /** 关联对象类型：ARTICLE/COMMENT/USER/REPORT（存量记录为 NULL）。 */
     private String refType;
 
+    /**
+     * 来源事件唯一标识（v2.1 起写入，存量记录为 NULL）：ArticleEvent.eventId 落库，
+     * 配合唯一索引 uk_user_event(user_id, event_id) 做同事件重放二级幂等；
+     * 同一文章多轮违规下架各自携带新 eventId，互不吞并。
+     */
+    private String eventId;
+
     /** 0 未读 / 1 已读。 */
     private Boolean isRead;
 

@@ -377,6 +377,7 @@ class AdminServiceImplTest {
 
         private final ReportDTO articleReport = reportOf("ARTICLE", 42L, 9L);
         private final ReportDTO commentReport = reportOf("COMMENT", 77L, 9L);
+        private final ReportDTO messageReport = reportOf("MESSAGE", 55L, 9L);
 
         @BeforeEach
         void login() {
@@ -453,6 +454,7 @@ class AdminServiceImplTest {
         @Test
         void banUser_callsUserBan_withReasonFallback() {
             when(interactionAdminClient.claimReport(eq(3L), any())).thenReturn(Result.ok(articleReport));
+            when(userClient.getById(9L)).thenReturn(Result.ok(userOf(9L, "USER")));
             when(userAdminClient.ban(eq(9L), any())).thenReturn(Result.ok(new UserInfoDTO()));
             when(interactionAdminClient.handleReport(eq(3L), any())).thenReturn(Result.ok(articleReport));
 
@@ -470,6 +472,7 @@ class AdminServiceImplTest {
         @Test
         void takedownAndBan_callsBoth() {
             when(interactionAdminClient.claimReport(eq(4L), any())).thenReturn(Result.ok(articleReport));
+            when(userClient.getById(9L)).thenReturn(Result.ok(userOf(9L, "USER")));
             when(articleAdminClient.takedown(eq(42L), any())).thenReturn(Result.ok(new ArticleDetailDTO()));
             when(userAdminClient.ban(eq(9L), any())).thenReturn(Result.ok(new UserInfoDTO()));
             when(interactionAdminClient.handleReport(eq(4L), any())).thenReturn(Result.ok(articleReport));
@@ -484,6 +487,7 @@ class AdminServiceImplTest {
         @Test
         void hideAndBan_callsRejectAndBan() {
             when(interactionAdminClient.claimReport(eq(5L), any())).thenReturn(Result.ok(commentReport));
+            when(userClient.getById(9L)).thenReturn(Result.ok(userOf(9L, "USER")));
             when(commentAdminClient.reject(77L)).thenReturn(Result.ok());
             when(userAdminClient.ban(eq(9L), any())).thenReturn(Result.ok(new UserInfoDTO()));
             when(interactionAdminClient.handleReport(eq(5L), any())).thenReturn(Result.ok(commentReport));
@@ -493,6 +497,131 @@ class AdminServiceImplTest {
             verify(commentAdminClient).reject(77L);
             verify(userAdminClient).ban(eq(9L), any());
             verifyNoInteractions(articleAdminClient);
+        }
+
+        // ---------- P1-4：入口预检与结单保护 ----------
+
+        @Test
+        void noteOver255Chars_rejectedBeforeClaim() {
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(1L, Map.of("action", "DISMISS", "note", "长".repeat(256))));
+
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+            verifyNoInteractions(interactionAdminClient, articleAdminClient, commentAdminClient, userAdminClient);
+        }
+
+        @Test
+        void noteExactly255Chars_accepted() {
+            when(interactionAdminClient.claimReport(eq(1L), any())).thenReturn(Result.ok(articleReport));
+            when(interactionAdminClient.handleReport(eq(1L), any())).thenReturn(Result.ok(articleReport));
+
+            Result<ReportDTO> result = service.handleReport(1L,
+                    Map.of("action", "DISMISS", "note", "记".repeat(255)));
+
+            assertEquals(0, result.getCode());
+        }
+
+        @Test
+        void downstreamNullResponse_throwsServerError_andReleasesClaim() {
+            when(interactionAdminClient.claimReport(eq(10L), any())).thenReturn(Result.ok(articleReport));
+            when(articleAdminClient.takedown(eq(42L), any())).thenReturn(null);
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(10L, Map.of("action", "TAKEDOWN_ARTICLE")));
+
+            assertEquals(ErrorCode.SERVER_ERROR, ex.getCode());
+            ArgumentCaptor<String> claimTok = ArgumentCaptor.forClass(String.class);
+            verify(interactionAdminClient).claimReport(eq(10L), claimTok.capture());
+            verify(interactionAdminClient).releaseReport(10L, claimTok.getValue());
+            verify(userAdminClient, never()).ban(any(), any());
+            verify(interactionAdminClient, never()).handleReport(eq(10L), any());
+        }
+
+        @Test
+        void banTargetIsAdmin_precheckRejects_beforeAnySideAction() {
+            when(interactionAdminClient.claimReport(eq(11L), any())).thenReturn(Result.ok(articleReport));
+            when(userClient.getById(9L)).thenReturn(Result.ok(userOf(9L, "ADMIN")));
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(11L, Map.of("action", "TAKEDOWN_AND_BAN")));
+
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+            verify(interactionAdminClient).releaseReport(eq(11L), any());
+            verifyNoInteractions(articleAdminClient, userAdminClient);
+            verify(interactionAdminClient, never()).handleReport(eq(11L), any());
+        }
+
+        @Test
+        void banTargetIsOperatorSelf_precheckRejects() {
+            ReportDTO selfReport = reportOf("ARTICLE", 42L, ADMIN_ID);
+            when(interactionAdminClient.claimReport(eq(12L), any())).thenReturn(Result.ok(selfReport));
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(12L, Map.of("action", "BAN_USER")));
+
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+            verify(interactionAdminClient).releaseReport(eq(12L), any());
+            verifyNoInteractions(userClient, userAdminClient);
+            verify(interactionAdminClient, never()).handleReport(eq(12L), any());
+        }
+
+        @Test
+        void messageReport_banActionAllowed_hideCommentRejected() {
+            // V3 私信举报：BAN_USER 合法（目标为普通用户）
+            when(interactionAdminClient.claimReport(eq(13L), any())).thenReturn(Result.ok(messageReport));
+            when(userClient.getById(9L)).thenReturn(Result.ok(userOf(9L, "USER")));
+            when(userAdminClient.ban(eq(9L), any())).thenReturn(Result.ok(new UserInfoDTO()));
+            when(interactionAdminClient.handleReport(eq(13L), any())).thenReturn(Result.ok(messageReport));
+
+            Result<ReportDTO> ok = service.handleReport(13L, Map.of("action", "BAN_USER"));
+            assertEquals(0, ok.getCode());
+            verify(userAdminClient).ban(eq(9L), any());
+
+            // MESSAGE 举报执行 HIDE_COMMENT → 兼容矩阵预检拒绝
+            when(interactionAdminClient.claimReport(eq(14L), any())).thenReturn(Result.ok(messageReport));
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(14L, Map.of("action", "HIDE_COMMENT")));
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+            verify(interactionAdminClient).releaseReport(eq(14L), any());
+            verify(commentAdminClient, never()).reject(any());
+        }
+
+        @Test
+        void banTargetLookupFails_precheckRejects_withoutTouchingUserBan() {
+            when(interactionAdminClient.claimReport(eq(15L), any())).thenReturn(Result.ok(articleReport));
+            when(userClient.getById(9L)).thenThrow(new RuntimeException("user-service timeout"));
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(15L, Map.of("action", "BAN_USER")));
+
+            assertEquals(ErrorCode.SERVER_ERROR, ex.getCode());
+            verify(interactionAdminClient).releaseReport(eq(15L), any());
+            verify(userAdminClient, never()).ban(any(), any());
+        }
+
+        @Test
+        void finalizeStepThrows_releasesClaim() {
+            when(interactionAdminClient.claimReport(eq(16L), any())).thenReturn(Result.ok(articleReport));
+            when(interactionAdminClient.handleReport(eq(16L), any()))
+                    .thenThrow(new RuntimeException("interaction-service timeout"));
+
+            assertThrows(RuntimeException.class,
+                    () -> service.handleReport(16L, Map.of("action", "DISMISS")));
+
+            verify(interactionAdminClient).releaseReport(eq(16L), any());
+        }
+
+        @Test
+        void messageReport_targetTypeUnknownActionCombination_rejected() {
+            // ARTICLE 举报不允许 HIDE_COMMENT
+            when(interactionAdminClient.claimReport(eq(17L), any())).thenReturn(Result.ok(articleReport));
+
+            BizException ex = assertThrows(BizException.class,
+                    () -> service.handleReport(17L, Map.of("action", "HIDE_COMMENT")));
+
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+            verify(interactionAdminClient).releaseReport(eq(17L), any());
+            verify(commentAdminClient, never()).reject(any());
         }
 
         @Test
@@ -608,6 +737,8 @@ class AdminServiceImplTest {
             Result<ReportDTO> result = service.handleReport(9L, Map.of("action", "DISMISS"));
 
             assertEquals(ErrorCode.CONFLICT, result.getCode());
+            // P1-4：结单未确认成功 → 按令牌释放抢占租约便于重试
+            verify(interactionAdminClient).releaseReport(eq(9L), any());
         }
     }
 
@@ -818,5 +949,9 @@ class AdminServiceImplTest {
         dto.setStatus("PENDING");
         dto.setCreatedAt(CREATED_AT);
         return dto;
+    }
+
+    private static UserInfoDTO userOf(long id, String role) {
+        return new UserInfoDTO(id, "bob", "Bob", null, null, role, CREATED_AT);
     }
 }

@@ -13,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
+import org.springframework.data.elasticsearch.core.IndexOperations;
 import org.springframework.data.elasticsearch.core.query.Query;
 
 import java.time.LocalDateTime;
@@ -31,18 +32,23 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-/** 纯 Mockito 单测（B3 强化版）：全事件权威回查、权威查询异常不降级写入、迟到事件防覆盖/防误删。 */
+/** 纯 Mockito 单测（B3 强化版 + P1-13 索引自愈）：全事件权威回查、权威查询异常不降级写入、迟到事件防覆盖/防误删、缺索引自动建索引与幂等删除。 */
 class ArticleIndexServiceTest {
 
     private ElasticsearchOperations elasticsearchOperations;
+    private IndexOperations indexOperations;
     private ArticleInternalClient articleInternalClient;
-    private ArticleIndexService service;
+    private ArticleIndexServiceImpl service;
 
     @BeforeEach
     void setUp() {
         elasticsearchOperations = mock(ElasticsearchOperations.class);
+        indexOperations = mock(IndexOperations.class);
         articleInternalClient = mock(ArticleInternalClient.class);
         service = new ArticleIndexServiceImpl(elasticsearchOperations, articleInternalClient);
+        // 默认索引已存在（存量行为回归），P1-13 缺索引场景在各用例内覆写
+        when(elasticsearchOperations.indexOps(ArticleDocument.class)).thenReturn(indexOperations);
+        when(indexOperations.exists()).thenReturn(true);
     }
 
     private ArticleEvent fullEvent() {
@@ -207,6 +213,77 @@ class ArticleIndexServiceTest {
         verifyNoInteractions(articleInternalClient);
     }
 
+    // ---------- P1-13：缺索引自动建索引、幂等删除与空库 reindex 容错 ----------
+
+    @Test
+    void syncFromEvent_whenIndexMissing_createsIndexWithMappingBeforeSave() {
+        when(indexOperations.exists()).thenReturn(false);
+        ArticleIndexDTO auth = dtoOf(42L);
+        auth.setStatus("PUBLISHED");
+        when(articleInternalClient.getById(42L)).thenReturn(Result.ok(auth));
+
+        service.syncFromEvent(fullEvent());
+
+        verify(indexOperations).createWithMapping();
+        verify(elasticsearchOperations).save(any(ArticleDocument.class));
+    }
+
+    @Test
+    void delete_whenIndexMissing_isIdempotent_withoutDeleteCall() {
+        when(indexOperations.exists()).thenReturn(false);
+
+        service.delete(42L);
+
+        verify(elasticsearchOperations, never()).delete(any(String.class), eq(ArticleDocument.class));
+        verify(indexOperations, never()).createWithMapping();
+    }
+
+    @Test
+    void reindex_onFreshEmptyEs_createsIndexAndSkipsMatchAllClear() {
+        when(indexOperations.exists()).thenReturn(false);
+        when(articleInternalClient.listPublished(1, 50)).thenReturn(Result.ok(PageResult.of(0, List.of())));
+
+        int count = service.reindex();
+
+        assertEquals(0, count);
+        verify(indexOperations).createWithMapping();
+        // 新建的空索引无需 matchAll 清空
+        verify(elasticsearchOperations, never()).delete(any(Query.class), eq(ArticleDocument.class));
+        verify(elasticsearchOperations, never()).save(anyList());
+    }
+
+    @Test
+    void reindex_whenIndexMissing_pullsAndSavesWithoutClearing() {
+        when(indexOperations.exists()).thenReturn(false);
+        List<ArticleIndexDTO> page1 = List.of(dtoOf(1L), dtoOf(2L));
+        when(articleInternalClient.listPublished(1, 50)).thenReturn(Result.ok(PageResult.of(2, page1)));
+        when(elasticsearchOperations.save(anyList())).thenAnswer(inv -> inv.getArgument(0));
+
+        int count = service.reindex();
+
+        assertEquals(2, count);
+        verify(indexOperations).createWithMapping();
+        verify(elasticsearchOperations, never()).delete(any(Query.class), eq(ArticleDocument.class));
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<ArticleDocument>> captor =
+                (ArgumentCaptor<List<ArticleDocument>>) (ArgumentCaptor<?>) ArgumentCaptor.forClass(List.class);
+        verify(elasticsearchOperations).save(captor.capture());
+        assertEquals(2, captor.getValue().size());
+    }
+
+    @Test
+    void startupInitialization_createsMissingIndex_andDegradesOnFailure() {
+        // 缺索引 → 启动可选初始化创建成功
+        when(indexOperations.exists()).thenReturn(false);
+        service.run(null);
+        verify(indexOperations).createWithMapping();
+
+        // 初始化异常 → 告警不阻断启动
+        org.mockito.Mockito.reset(indexOperations);
+        when(elasticsearchOperations.indexOps(ArticleDocument.class)).thenThrow(new RuntimeException("es down"));
+        org.assertj.core.api.Assertions.assertThatCode(() -> service.run(null)).doesNotThrowAnyException();
+    }
+
     @Test
     void reindex_pullsAllPages_clearsAndSaves() {
         List<ArticleIndexDTO> page1 = new ArrayList<>();
@@ -224,6 +301,8 @@ class ArticleIndexServiceTest {
         int count = service.reindex();
 
         assertEquals(55, count);
+        // 索引已存在（默认桩）→ 保留 matchAll 清空
+        verify(indexOperations, never()).createWithMapping();
         verify(elasticsearchOperations).delete(any(Query.class), eq(ArticleDocument.class));
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<ArticleDocument>> captor =
@@ -239,7 +318,10 @@ class ArticleIndexServiceTest {
         when(articleInternalClient.listPublished(1, 50)).thenReturn(Result.fail(50001, "article down"));
 
         assertThrows(RuntimeException.class, () -> service.reindex());
-        verifyNoInteractions(elasticsearchOperations);
+        // P1-13 后不再"零 ES 交互"（ensureIndexExists 会检查索引），但绝不写入/清空
+        verify(indexOperations, never()).createWithMapping();
+        verify(elasticsearchOperations, never()).save(anyList());
+        verify(elasticsearchOperations, never()).delete(any(Query.class), eq(ArticleDocument.class));
     }
 
     private ArticleIndexDTO dtoOf(long id) {

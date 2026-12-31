@@ -95,37 +95,40 @@ public class DmWsSessionRegistry {
         return false;
     }
 
-    /** 注册连接；超过每用户并发上限返回 false（调用方关闭新连接，不影响既有连接）。 */
+    /**
+     * 注册连接；超过每用户并发上限返回 false（调用方关闭新连接，不影响既有连接）。
+     * P1-12：全程置于 {@code sessionsByUser.compute(uid, ...)} 原子段内，
+     * 消除「取列表引用 → 注销方删空桶 → 注册方写入脱离 map 的旧列表」脱链竞态。
+     */
     public boolean register(WebSocketSession session, DmWsAuthRevalidator.SessionIdentity identity) {
         long now = System.currentTimeMillis();
-        CopyOnWriteArrayList<ManagedSession> list =
-                sessionsByUser.computeIfAbsent(identity.uid(), k -> new CopyOnWriteArrayList<>());
-        synchronized (list) {
+        boolean[] accepted = {false};
+        sessionsByUser.compute(identity.uid(), (uid, existing) -> {
+            CopyOnWriteArrayList<ManagedSession> list =
+                    existing == null ? new CopyOnWriteArrayList<>() : existing;
             list.removeIf(ms -> !ms.session.isOpen());
             if (list.size() >= maxConnectionsPerUser) {
-                return false;
+                accepted[0] = false;
+                return list;
             }
             list.add(new ManagedSession(session, identity, now));
-            return true;
-        }
+            accepted[0] = true;
+            return list;
+        });
+        return accepted[0];
     }
 
-    /** 注销连接并清理空用户槽位。 */
+    /** 注销连接并清理空用户槽位（compute 原子段内完成移除与删桶，P1-12）。 */
     public void unregister(WebSocketSession session) {
         Object attr = session.getAttributes().get(ATTR_IDENTITY);
         if (!(attr instanceof DmWsAuthRevalidator.SessionIdentity id)) {
             return;
         }
-        CopyOnWriteArrayList<ManagedSession> list = sessionsByUser.get(id.uid());
-        if (list == null) {
-            return;
-        }
-        synchronized (list) {
+        sessionsByUser.computeIfPresent(id.uid(), (uid, list) -> {
             list.removeIf(ms -> ms.session.getId().equals(session.getId()) || !ms.session.isOpen());
-            if (list.isEmpty()) {
-                sessionsByUser.remove(id.uid(), list);
-            }
-        }
+            // 返回 null 即原子移除空桶，杜绝并发 register 拿到被摘除的旧列表引用
+            return list.isEmpty() ? null : list;
+        });
     }
 
     /** 更新心跳活跃时间。 */

@@ -22,8 +22,8 @@ x-app: &app
     nacos: {condition: service_healthy}
     redis: {condition: service_started}
     rabbitmq: {condition: service_healthy}
-    minio: {condition: service_started}
-    elasticsearch: {condition: service_started}
+    minio: {condition: service_healthy}
+    elasticsearch: {condition: service_healthy}
 
 services:
   mysql:
@@ -73,6 +73,12 @@ services:
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     volumes:
       - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9200/_cluster/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
   minio:
     image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
     entrypoint: ["/opt/bitnami/minio/bin/minio"]
@@ -85,6 +91,12 @@ services:
         aliases: [minio.blog]
     volumes:
       - media-data:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
   user:
     <<: *app
     environment:

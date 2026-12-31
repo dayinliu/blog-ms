@@ -18,6 +18,7 @@
       >
         <el-option label="文章举报" value="ARTICLE" />
         <el-option label="评论举报" value="COMMENT" />
+        <el-option label="私信举报" value="MESSAGE" />
       </el-select>
       <div class="toolbar-spacer" />
       <el-button :icon="Refresh" circle @click="load" />
@@ -28,8 +29,8 @@
       <el-table-column label="ID" prop="id" width="70" />
       <el-table-column label="目标类型" width="92">
         <template #default="{ row }">
-          <el-tag :type="row.targetType === 'ARTICLE' ? 'primary' : 'warning'" size="small">
-            {{ row.targetType === 'ARTICLE' ? '文章' : '评论' }}
+          <el-tag :type="targetTypeTag(row.targetType)" size="small">
+            {{ targetTypeText(row.targetType) }}
           </el-tag>
         </template>
       </el-table-column>
@@ -142,6 +143,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listReports, releaseReport } from '@/api/admin'
 import { formatDateTime } from '@/utils/format'
+import { targetTypeText, targetTypeTag } from '@/utils/targetType'
 import ReportHandleDialog from '@/components/ReportHandleDialog.vue'
 
 const query = reactive({ page: 1, size: 10, status: '', targetType: '' })

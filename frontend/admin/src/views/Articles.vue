@@ -106,7 +106,7 @@
       <el-table-column label="创建时间" width="150">
         <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="380" fixed="right">
+      <el-table-column label="操作" width="380" :fixed="narrow ? false : 'right'">
         <template #default="{ row }">
           <el-button size="small" type="primary" text @click="openPreview(row)">预览</el-button>
           <el-button size="small" type="primary" text @click="goEdit(row)">编辑</el-button>
@@ -132,13 +132,13 @@
             审核合规
           </el-button>
           <el-button
-            v-if="row.status === 'PUBLISHED' || row.status === 'OFFLINE'"
+            v-if="['PUBLISHED', 'OFFLINE', 'PENDING_REVIEW'].includes(row.status)"
             size="small"
             type="danger"
             text
             @click="openTakedown(row)"
           >
-            违规下架
+            {{ row.status === 'PENDING_REVIEW' ? '驳回申诉' : '违规下架' }}
           </el-button>
           <el-button
             v-if="row.status === 'TAKEDOWN' || row.status === 'OFFLINE'"
@@ -240,7 +240,7 @@
     <el-dialog
       v-model="takedownDialog.visible"
       :title="`违规下架「${takedownDialog.row?.title || ''}」`"
-      width="480px"
+      width="min(480px, 94vw)"
       :close-on-click-modal="false"
       @closed="resetTakedown"
     >
@@ -294,7 +294,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { MdPreview } from 'md-editor-v3'
@@ -312,6 +312,13 @@ import { createCategory } from '@/api/category'
 import { formatCount, formatDateTime } from '@/utils/format'
 
 const router = useRouter()
+const mobile = window.matchMedia('(max-width: 720px)')
+const narrow = ref(mobile.matches)
+function updateWidth() {
+  narrow.value = mobile.matches
+}
+onMounted(() => mobile.addEventListener('change', updateWidth))
+onBeforeUnmount(() => mobile.removeEventListener('change', updateWidth))
 
 const query = reactive({ page: 1, size: 10, status: '', reviewStatus: '', keyword: '' })
 const rows = ref([])
@@ -366,12 +373,11 @@ function reviewTag(reviewStatus) {
   )
 }
 
-/** 事后审核合规：待巡检/审核驳回的文章，或申诉待复审的文章 */
+/** 事后审核合规：申诉待复审的文章，或已发布但尚未巡检合规（含被驳回）的文章 */
 function canApprove(row) {
   return (
     row.status === 'PENDING_REVIEW' ||
-    row.reviewStatus === 'UNREVIEWED' ||
-    row.reviewStatus === 'REJECTED'
+    (row.status === 'PUBLISHED' && row.reviewStatus !== 'APPROVED')
   )
 }
 

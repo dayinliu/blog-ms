@@ -1,6 +1,7 @@
 package com.blog.article.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.blog.article.dto.ArchiveDTO;
 import com.blog.article.dto.ArticleAutosaveRequest;
 import com.blog.article.dto.ArticleAuthorAggregateRow;
@@ -38,6 +39,7 @@ import com.blog.contract.feign.UserClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -51,12 +53,15 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 
 /**
  * 文章服务实现（契约 v2.0）。
@@ -177,16 +182,22 @@ public class ArticleServiceImpl implements ArticleService {
         validateCategory(request.getCategoryId());
         List<String> tags = normalizeTags(request.getTags());
 
-        article.setTitle(request.getTitle().trim());
-        article.setSummary(request.getSummary());
-        article.setContent(request.getContent());
-        article.setCoverUrl(request.getCoverUrl());
-        article.setCategoryId(request.getCategoryId());
-
         boolean wasPublished = Article.STATUS_PUBLISHED.equals(article.getStatus());
-        clearCounterFields(article);
+        // P1-7：带乐观锁 version 条件的条件更新，显式 set 允许置空 summary/coverUrl/categoryId
+        // （updateById 的 NOT_NULL 策略会丢弃 null 赋值）；不触碰 view/like/favorite/comment 计数列
+        LambdaUpdateWrapper<Article> wrapper = new LambdaUpdateWrapper<Article>()
+                .eq(Article::getId, id)
+                .eq(Article::getVersion, article.getVersion())
+                .set(Article::getTitle, request.getTitle().trim())
+                .set(Article::getSummary, request.getSummary())
+                .set(Article::getContent, request.getContent())
+                .set(Article::getCoverUrl, request.getCoverUrl())
+                .set(Article::getCategoryId, request.getCategoryId())
+                .set(wasPublished, Article::getReviewStatus, Article.REVIEW_UNREVIEWED) // P1-6
+                .set(Article::getUpdatedAt, LocalDateTime.now())
+                .set(Article::getVersion, article.getVersion() + 1);
         // version 乐观锁：并发修改返回 0 行 → 40901
-        if (articleMapper.updateById(article) == 0) {
+        if (articleMapper.update(null, wrapper) == 0) {
             throw new BizException(ErrorCode.CONFLICT, "文章已被他人修改，请刷新后重试");
         }
         saveTagRels(id, tags);
@@ -226,6 +237,10 @@ public class ArticleServiceImpl implements ArticleService {
         if (request.getCategoryId() != null) {
             validateCategory(request.getCategoryId());
             article.setCategoryId(request.getCategoryId());
+        }
+        // P1-6：已发布文章被编辑后回到待审队列（先发后审），防止违规内容借自动保存绕过复审
+        if (Article.STATUS_PUBLISHED.equals(article.getStatus())) {
+            article.setReviewStatus(Article.REVIEW_UNREVIEWED);
         }
         article.setUpdatedAt(LocalDateTime.now());
         clearCounterFields(article);
@@ -326,18 +341,40 @@ public class ArticleServiceImpl implements ArticleService {
     public ArticleDetailDTO approve(Long id) {
         UserContext.requireAdmin();
         Article article = requireArticle(id);
-        article.setReviewStatus(Article.REVIEW_APPROVED);
         boolean wasPendingReview = Article.STATUS_PENDING_REVIEW.equals(article.getStatus());
         if (wasPendingReview) {
+            // P1-7：申诉恢复发布走条件更新显式置空违规下架字段（updateById 的 NOT_NULL 策略丢 null）；
+            // 同步改写内存实体，保证 fresh 查询失败时返回的 DTO 仍与库内一致
+            LocalDateTime publishedAt = article.getPublishedAt() == null
+                    ? LocalDateTime.now() : article.getPublishedAt();
             article.setStatus(Article.STATUS_PUBLISHED);
-            if (article.getPublishedAt() == null) {
-                article.setPublishedAt(LocalDateTime.now());
+            article.setReviewStatus(Article.REVIEW_APPROVED);
+            article.setPublishedAt(publishedAt);
+            article.setTakedownReason(null);
+            article.setTakedownAt(null);
+            article.setTakedownBy(null);
+            article.setUpdatedAt(LocalDateTime.now());
+            LambdaUpdateWrapper<Article> wrapper = new LambdaUpdateWrapper<Article>()
+                    .eq(Article::getId, id)
+                    .eq(Article::getVersion, article.getVersion())
+                    .set(Article::getStatus, Article.STATUS_PUBLISHED)
+                    .set(Article::getReviewStatus, Article.REVIEW_APPROVED)
+                    .set(Article::getPublishedAt, publishedAt)
+                    .set(Article::getTakedownReason, null)
+                    .set(Article::getTakedownAt, null)
+                    .set(Article::getTakedownBy, null)
+                    .set(Article::getUpdatedAt, LocalDateTime.now())
+                    .set(Article::getVersion, article.getVersion() + 1);
+            if (articleMapper.update(null, wrapper) == 0) {
+                throw new BizException(ErrorCode.CONFLICT, "文章已被他人修改，请刷新后重试");
             }
-        }
-        article.setUpdatedAt(LocalDateTime.now());
-        clearCounterFields(article);
-        if (articleMapper.updateById(article) == 0) {
-            throw new BizException(ErrorCode.CONFLICT, "文章已被他人修改，请刷新后重试");
+        } else {
+            article.setReviewStatus(Article.REVIEW_APPROVED);
+            article.setUpdatedAt(LocalDateTime.now());
+            clearCounterFields(article);
+            if (articleMapper.updateById(article) == 0) {
+                throw new BizException(ErrorCode.CONFLICT, "文章已被他人修改，请刷新后重试");
+            }
         }
         Article fresh = articleMapper.selectById(id);
         Article current = fresh != null ? fresh : article;
@@ -389,17 +426,29 @@ public class ArticleServiceImpl implements ArticleService {
         if (!Article.STATUS_TAKEDOWN.equals(article.getStatus()) && !Article.STATUS_OFFLINE.equals(article.getStatus())) {
             throw new BizException(ErrorCode.CONFLICT, "仅违规下架或自主下架状态可恢复上架");
         }
+        // P1-7：带乐观锁的条件更新显式置空 takedown_*（updateById 的 NOT_NULL 策略丢弃 null 赋值）；
+        // 同步改写内存实体，保证 fresh 查询失败时返回的 DTO 仍与库内一致
+        LocalDateTime publishedAt = article.getPublishedAt() == null
+                ? LocalDateTime.now() : article.getPublishedAt();
         article.setStatus(Article.STATUS_PUBLISHED);
         article.setReviewStatus(Article.REVIEW_APPROVED);
+        article.setPublishedAt(publishedAt);
         article.setTakedownReason(null);
         article.setTakedownAt(null);
         article.setTakedownBy(null);
-        if (article.getPublishedAt() == null) {
-            article.setPublishedAt(LocalDateTime.now());
-        }
         article.setUpdatedAt(LocalDateTime.now());
-        clearCounterFields(article);
-        if (articleMapper.updateById(article) == 0) {
+        LambdaUpdateWrapper<Article> wrapper = new LambdaUpdateWrapper<Article>()
+                .eq(Article::getId, id)
+                .eq(Article::getVersion, article.getVersion())
+                .set(Article::getStatus, Article.STATUS_PUBLISHED)
+                .set(Article::getReviewStatus, Article.REVIEW_APPROVED)
+                .set(Article::getPublishedAt, publishedAt)
+                .set(Article::getTakedownReason, null)
+                .set(Article::getTakedownAt, null)
+                .set(Article::getTakedownBy, null)
+                .set(Article::getUpdatedAt, LocalDateTime.now())
+                .set(Article::getVersion, article.getVersion() + 1);
+        if (articleMapper.update(null, wrapper) == 0) {
             throw new BizException(ErrorCode.CONFLICT, "文章已被他人修改，请刷新后重试");
         }
         Article fresh = articleMapper.selectById(id);
@@ -725,12 +774,12 @@ public class ArticleServiceImpl implements ArticleService {
         }
     }
 
-    /** 标签去空格、去重、去空名，超长 40001。 */
+    /** 标签去空格、按小写（Locale.ROOT）去重（保留首次写法）、去空名，超长 40001（P1-8）。 */
     private List<String> normalizeTags(List<String> tags) {
         if (tags == null || tags.isEmpty()) {
             return List.of();
         }
-        LinkedHashSet<String> names = new LinkedHashSet<>();
+        Map<String, String> seen = new LinkedHashMap<>();
         for (String raw : tags) {
             if (raw == null) {
                 continue;
@@ -742,22 +791,29 @@ public class ArticleServiceImpl implements ArticleService {
             if (name.length() > MAX_TAG_NAME_LENGTH) {
                 throw BizException.badRequest("标签名最长 " + MAX_TAG_NAME_LENGTH + " 字：" + name);
             }
-            names.add(name);
+            // ["Java","java"] 视为同一标签（库内 name 唯一索引在 CI 排序规则下不区分大小写）
+            seen.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
         }
-        return new ArrayList<>(names);
+        return new ArrayList<>(seen.values());
     }
 
-    /** 标签全量替换：先清 rel，再按名 upsert tag 并插入 rel。 */
+    /** 标签全量替换：先清 rel，再按名 upsert tag 并插入 rel（按 tagId 去重，P1-8）。 */
     private void saveTagRels(Long articleId, List<String> names) {
         tagRelMapper.delete(new LambdaQueryWrapper<ArticleTagRel>().eq(ArticleTagRel::getArticleId, articleId));
+        Set<Long> seenTagIds = new LinkedHashSet<>();
         for (String name : names) {
-            ArticleTagRel rel = new ArticleTagRel();
-            rel.setArticleId(articleId);
-            rel.setTagId(upsertTag(name));
-            tagRelMapper.insert(rel);
+            Long tagId = upsertTag(name);
+            // 并发 upsert 可能解析出相同 tagId，跳过重复 rel 防 uk_article_tag 冲突
+            if (seenTagIds.add(tagId)) {
+                ArticleTagRel rel = new ArticleTagRel();
+                rel.setArticleId(articleId);
+                rel.setTagId(tagId);
+                tagRelMapper.insert(rel);
+            }
         }
     }
 
+    /** 按名 upsert 标签：插入并发唯一键冲突时回查已有记录（P1-8），绝不向调用方抛 500。 */
     private Long upsertTag(String name) {
         ArticleTag existing = tagMapper.selectOne(new LambdaQueryWrapper<ArticleTag>().eq(ArticleTag::getName, name));
         if (existing != null) {
@@ -765,15 +821,26 @@ public class ArticleServiceImpl implements ArticleService {
         }
         ArticleTag tag = new ArticleTag();
         tag.setName(name);
-        tagMapper.insert(tag); // IdType.AUTO，插入后回填 id
-        return tag.getId();
+        try {
+            tagMapper.insert(tag); // IdType.AUTO，插入后回填 id
+            return tag.getId();
+        } catch (DuplicateKeyException e) {
+            // 并发建同名词标签：回查抢先写入的记录，取其 id
+            ArticleTag race = tagMapper.selectOne(new LambdaQueryWrapper<ArticleTag>().eq(ArticleTag::getName, name));
+            if (race != null) {
+                return race.getId();
+            }
+            throw e;
+        }
     }
 
-    /** 组装 ArticleEvent（契约全字段，含可选 authorNickname/authorAvatar/publishedAt）。 */
+    /** 组装 ArticleEvent（契约全字段，含可选 authorNickname/authorAvatar/publishedAt 与唯一 eventId）。 */
     private ArticleEvent buildEvent(Article article, ArticleEvent.Action action) {
         ArticleEvent event = new ArticleEvent();
         event.setAction(action);
         event.setId(article.getId());
+        // P1-14：每轮事件分配唯一 eventId，通知侧按 (userId, eventId) 幂等，二次下架不再被旧三元组吞并
+        event.setEventId(UUID.randomUUID().toString());
         event.setTitle(article.getTitle());
         event.setSummary(article.getSummary());
         event.setContent(article.getContent());

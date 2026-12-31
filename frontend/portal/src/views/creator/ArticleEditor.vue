@@ -60,11 +60,19 @@ async function loadMeta() {
 }
 
 /* ---- 加载已有文章 ---- */
+let editorEpoch = 0
+let baseline = ''
+let debounceTimer = null
+let autosavePromise = null
+
 async function loadArticle(id) {
+  resetEditor()
+  const epoch = editorEpoch
   pageLoading.value = true
   loadFailed.value = false
   try {
     const detail = await getArticleDetail(id)
+    if (epoch !== editorEpoch) return
     form.title = detail?.title || ''
     form.content = detail?.content || ''
     form.summary = detail?.summary || ''
@@ -77,48 +85,88 @@ async function loadArticle(id) {
     createdLocally.value = true // 已有稿件，自动保存可走 autosave
     snapshotBaseline()
   } catch {
-    loadFailed.value = true
+    if (epoch === editorEpoch) loadFailed.value = true
   } finally {
-    pageLoading.value = false
+    if (epoch === editorEpoch) pageLoading.value = false
   }
+}
+
+/** 切回新建态时完整重置表单 / id / 状态 / 基线与定时器（路由复用组件实例） */
+function resetEditor() {
+  editorEpoch++
+  clearTimeout(debounceTimer)
+  form.title = ''
+  form.content = ''
+  form.summary = ''
+  form.coverUrl = ''
+  form.categoryId = null
+  form.tags = []
+  currentLoadedId.value = null
+  createdLocally.value = false
+  articleStatus.value = 'DRAFT'
+  takedownReason.value = ''
+  autosaveState.value = 'idle'
+  lastSavedAt.value = ''
+  loadFailed.value = false
+  pageLoading.value = false
+  snapshotBaseline()
 }
 
 watch(
   () => route.params.id,
   (id) => {
-    const n = Number(id)
     if (route.name !== 'article-editor' && route.name !== 'article-editor-new') return
-    if (Number.isInteger(n) && n > 0 && currentLoadedId.value !== n) {
-      loadArticle(n)
+    const n = Number(id)
+    if (Number.isInteger(n) && n > 0) {
+      // 切换到另一篇文章：重载目标文章
+      if (currentLoadedId.value !== n) loadArticle(n)
+    } else {
+      // 编辑态切回新建态：完整重置，防止复用上一篇文章内容
+      resetEditor()
     }
   },
   { immediate: true }
 )
 
 /* ---- 3 秒防抖自动保存 ---- */
-let baseline = ''
-let debounceTimer = null
-
 function snapshotBaseline() {
-  baseline = JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId])
+  baseline = JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId, form.tags])
 }
 
 function isDirty() {
-  return baseline !== JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId])
+  return baseline !== JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId, form.tags])
 }
 
 function scheduleAutosave() {
-  if (!isDirty()) return
   clearTimeout(debounceTimer)
+  if (!isDirty() || pageLoading.value) return
+  if (!saving.value) autosaveState.value = 'dirty'
   debounceTimer = setTimeout(() => {
-    doAutosave()
+    runAutosave()
   }, 3000)
 }
 
 watch(
-  () => [form.title, form.content, form.summary, form.coverUrl, form.categoryId],
-  () => scheduleAutosave()
+  () => [form.title, form.content, form.summary, form.coverUrl, form.categoryId, form.tags],
+  () => scheduleAutosave(),
+  { deep: true }
 )
+
+/** 等待在途建稿/保存完成（失败静默，由后续动作自行决定重试） */
+function waitPendingAutosave() {
+  if (!autosavePromise) return Promise.resolve()
+  return autosavePromise.catch(() => {})
+}
+
+/** 串行入口：同一时刻至多一个在途保存，避免并发重复建稿 */
+function runAutosave() {
+  if (!autosavePromise) {
+    autosavePromise = doAutosave().finally(() => {
+      autosavePromise = null
+    })
+  }
+  return autosavePromise
+}
 
 function payload() {
   return {
@@ -131,8 +179,37 @@ function payload() {
   }
 }
 
+/** 保存成功后的统一状态回写（时间戳 + saved 态） */
+function touchSavedNow() {
+  const now = new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  lastSavedAt.value = `${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`
+  autosaveState.value = 'saved'
+}
+
+function captureSave(sent = JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId, form.tags])) {
+  const epoch = editorEpoch
+  return () => {
+    if (epoch !== editorEpoch) return false
+    baseline = sent
+    if (isDirty()) {
+      autosaveState.value = 'dirty'
+      scheduleAutosave()
+      return false
+    }
+    touchSavedNow()
+    return true
+  }
+}
+
 async function doAutosave() {
-  if (saving.value) return
+  if (saving.value || publishing.value || appealing.value) {
+    scheduleAutosave()
+    return
+  }
+  const epoch = editorEpoch
+  const sent = JSON.stringify([form.title, form.content, form.summary, form.coverUrl, form.categoryId, form.tags])
+  const complete = captureSave(sent)
   saving.value = true
   autosaveState.value = 'saving'
   try {
@@ -143,11 +220,15 @@ async function doAutosave() {
         return
       }
       const detail = await createArticle(payload())
+      if (epoch !== editorEpoch) return
       const newId = Number(detail?.id)
       currentLoadedId.value = newId
       createdLocally.value = true
       // 同步路由到编辑态；先记 id 再 replace 防止 watch 重复加载
       router.replace(`/creator/editor/${newId}`).catch(() => {})
+    } else if (JSON.stringify(JSON.parse(baseline).slice(2)) !== JSON.stringify(JSON.parse(sent).slice(2))) {
+      // 增量接口不支持标签和清空元数据，必须走完整更新。
+      await updateArticle(currentLoadedId.value, payload())
     } else {
       await autosaveArticle(currentLoadedId.value, {
         title: form.title.trim() || undefined,
@@ -157,11 +238,39 @@ async function doAutosave() {
         categoryId: form.categoryId || undefined
       })
     }
-    snapshotBaseline()
-    const now = new Date()
-    const p = (n) => String(n).padStart(2, '0')
-    lastSavedAt.value = `${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`
-    autosaveState.value = 'saved'
+    complete()
+  } catch {
+    if (epoch === editorEpoch) autosaveState.value = 'error'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function manualSave() {
+  if ((saving.value && !autosavePromise) || publishing.value || appealing.value) return
+  clearTimeout(debounceTimer)
+  // 先等在途建稿/保存完成，避免并发重复创建文章
+  await waitPendingAutosave()
+  if (!currentLoadedId.value) {
+    if (!form.title.trim() || !form.content.trim()) {
+      ElMessage.warning('首次保存需要先填写标题与正文')
+      return
+    }
+    await runAutosave()
+    if (autosaveState.value === 'saved') ElMessage.success('已保存')
+    return
+  }
+  if (!form.title.trim() || !form.content.trim()) {
+    ElMessage.warning('标题与正文不能为空，无法保存')
+    return
+  }
+  // 已有稿件：走完整 updateArticle（包含 tags 等全部字段）
+  const complete = captureSave()
+  saving.value = true
+  autosaveState.value = 'saving'
+  try {
+    await updateArticle(currentLoadedId.value, payload())
+    if (complete()) ElMessage.success('已保存')
   } catch {
     autosaveState.value = 'error'
   } finally {
@@ -169,20 +278,9 @@ async function doAutosave() {
   }
 }
 
-async function manualSave() {
-  clearTimeout(debounceTimer)
-  if (!currentLoadedId.value) {
-    if (!form.title.trim() || !form.content.trim()) {
-      ElMessage.warning('首次保存需要先填写标题与正文')
-      return
-    }
-  }
-  await doAutosave()
-  if (autosaveState.value === 'saved') ElMessage.success('已保存')
-}
-
 /* ---- 发布 / 下架 / 申诉 / 删除 ---- */
 async function onPublish() {
+  if ((saving.value && !autosavePromise) || publishing.value || appealing.value) return
   clearTimeout(debounceTimer)
   if (!form.title.trim()) {
     ElMessage.warning('发布前请填写标题')
@@ -192,9 +290,28 @@ async function onPublish() {
     ElMessage.warning('发布前请填写正文')
     return
   }
+  // 已发布文章：主按钮仅更新内容，绝不再调用 /publish（重复发布会 409）
+  if (articleStatus.value === 'PUBLISHED') {
+    if (!currentLoadedId.value) return
+    await waitPendingAutosave()
+    publishing.value = true
+    const complete = captureSave()
+    try {
+      await updateArticle(currentLoadedId.value, payload())
+      if (complete()) ElMessage.success('更新成功')
+    } catch {
+      /* 拦截器已提示 */
+    } finally {
+      publishing.value = false
+    }
+    return
+  }
   publishing.value = true
   try {
+    // 先等待在途建稿/保存完成，避免并发重复建稿
+    await waitPendingAutosave()
     // 先把最新内容落库再发布
+    const complete = captureSave()
     if (!currentLoadedId.value) {
       const detail = await createArticle(payload())
       currentLoadedId.value = Number(detail?.id)
@@ -202,8 +319,8 @@ async function onPublish() {
       router.replace(`/creator/editor/${currentLoadedId.value}`).catch(() => {})
     } else if (isDirty()) {
       await updateArticle(currentLoadedId.value, payload())
-      snapshotBaseline()
     }
+    if (!complete()) return
     await publishArticle(currentLoadedId.value)
     articleStatus.value = 'PUBLISHED'
     ElMessage.success('发布成功')
@@ -247,6 +364,18 @@ async function onAppeal() {
   }
   appealing.value = true
   try {
+    clearTimeout(debounceTimer)
+    await waitPendingAutosave()
+    if (!form.title.trim() || !form.content.trim()) {
+      ElMessage.warning('申诉前请先完善标题与正文')
+      return
+    }
+    // 申诉前先落库未保存改动，确保管理员复审看到的是最新内容
+    const complete = captureSave()
+    if (isDirty()) {
+      await updateArticle(currentLoadedId.value, payload())
+      if (!complete()) return
+    }
     await appealArticle(currentLoadedId.value)
     articleStatus.value = 'PENDING_REVIEW'
     ElMessage.success('申诉已提交，等待管理员复审')
@@ -295,8 +424,9 @@ onBeforeRouteLeave(async () => {
         distinguishCancelAndClose: true
       }
     )
-    await doAutosave()
-    return true
+    await waitPendingAutosave()
+    if (isDirty()) await runAutosave()
+    return !isDirty()
   } catch (action) {
     return action === 'cancel'
   }
@@ -327,10 +457,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  editorEpoch++
   clearTimeout(debounceTimer)
 })
 
 const autosaveText = computed(() => {
+  if (autosaveState.value === 'dirty') return '有未保存的改动'
   if (autosaveState.value === 'saving') return '自动保存中…'
   if (autosaveState.value === 'saved' && lastSavedAt.value) return `已自动保存 ${lastSavedAt.value}`
   if (autosaveState.value === 'error') return '自动保存失败，请检查网络后手动保存'
@@ -339,7 +471,8 @@ const autosaveText = computed(() => {
 
 const publishBtnText = computed(() => {
   if (articleStatus.value === 'OFFLINE') return '重新发布'
-  if (articleStatus.value === 'PUBLISHED') return '更新并重新发布'
+  // 已发布文章主按钮只做内容更新，不再触发发布接口
+  if (articleStatus.value === 'PUBLISHED') return '保存更新'
   return '立即发布'
 })
 
@@ -387,6 +520,9 @@ const canShowPublish = computed(
               {{ autosaveText }}
             </span>
             <span class="editor-header__spacer"></span>
+            <el-button plain round @click="manualSave">
+              {{ articleStatus === 'TAKEDOWN' ? '保存修改' : '保存草稿' }}
+            </el-button>
             <el-button
               v-if="articleStatus === 'TAKEDOWN'"
               type="danger"
@@ -395,7 +531,6 @@ const canShowPublish = computed(
               @click="onAppeal"
             >重新提交申诉</el-button>
             <template v-else>
-              <el-button plain round @click="manualSave">保存草稿</el-button>
               <el-button
                 v-if="articleStatus === 'PUBLISHED'"
                 type="warning"

@@ -373,7 +373,7 @@ class UserServiceImplTest {
     /** 契约 v2.0 §3.1：禁止降级最后一个管理员（行锁 selectAdminIdsForUpdate）。 */
     @Test
     void updateRole_demoteLastAdmin_throws40001() {
-        when(userMapper.selectById(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
         when(userMapper.selectAdminIdsForUpdate()).thenReturn(List.of(7L));
 
         BizException e = assertThrows(BizException.class,
@@ -386,8 +386,9 @@ class UserServiceImplTest {
 
     @Test
     void updateRole_demoteAdminWithOtherAdmins_succeedsAndBumpsTokenVersion() {
-        when(userMapper.selectById(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
         when(userMapper.selectAdminIdsForUpdate()).thenReturn(List.of(1L, 7L));
+        when(userMapper.update(isNull(), any())).thenReturn(1);
 
         UserInfoDTO dto = userService.updateRole(7L, "USER", 999L);
 
@@ -396,11 +397,41 @@ class UserServiceImplTest {
         verify(valueOperations).set(UserServiceImpl.AUTH_STATE_KEY_PREFIX + 7, "ACTIVE|USER|2|");
     }
 
+    /** P1-3：封禁用户禁止提权为 ADMIN（业务预检，不触碰 DB 更新与 Redis）。 */
+    @Test
+    void updateRole_promoteBannedUserToAdmin_throws40001() {
+        User banned = user(6L, "USER", User.STATUS_BANNED);
+        when(userMapper.selectByIdForUpdate(6L)).thenReturn(banned);
+
+        BizException e = assertThrows(BizException.class,
+                () -> userService.updateRole(6L, "ADMIN", 999L));
+
+        assertEquals(ErrorCode.BAD_REQUEST, e.getCode());
+        assertTrue(e.getMessage().contains("封禁用户"));
+        verify(userMapper, never()).update(isNull(), any());
+        verify(valueOperations, never()).set(anyString(), anyString());
+    }
+
+    /** P1-3：updateRole / ban / unban 必须走 FOR UPDATE 行锁读取权威记录。 */
+    @Test
+    void adminMutations_useSelectByIdForUpdate_rowLock() throws Exception {
+        String sql = UserMapper.class.getMethod("selectByIdForUpdate", long.class)
+                .getAnnotation(org.apache.ibatis.annotations.Select.class).value()[0];
+        assertTrue(sql.contains("FOR UPDATE"), "selectByIdForUpdate 必须带 FOR UPDATE 行锁: " + sql);
+        assertTrue(sql.contains("deleted = 0"), "selectByIdForUpdate 必须过滤逻辑删除: " + sql);
+
+        String adminIdsSql = UserMapper.class.getMethod("selectAdminIdsForUpdate")
+                .getAnnotation(org.apache.ibatis.annotations.Select.class).value()[0];
+        assertTrue(adminIdsSql.contains("status = 'ACTIVE'"),
+                "selectAdminIdsForUpdate 必须过滤在任（ACTIVE）管理员: " + adminIdsSql);
+        assertTrue(adminIdsSql.contains("FOR UPDATE"), "selectAdminIdsForUpdate 必须带 FOR UPDATE 行锁: " + adminIdsSql);
+    }
+
     // ---------- 管理端：封禁/解封 ----------
 
     @Test
     void ban_setsStatusReasonAndWritesRedis() {
-        when(userMapper.selectById(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
         when(userMapper.update(isNull(), any())).thenReturn(1);
 
         UserInfoDTO dto = userService.ban(5L, "刷屏作弊", 1L);
@@ -415,7 +446,7 @@ class UserServiceImplTest {
 
     @Test
     void ban_blankReason_fallsBackToDefaultText() {
-        when(userMapper.selectById(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
         when(userMapper.update(isNull(), any())).thenReturn(1);
 
         UserInfoDTO dto = userService.ban(5L, "  ", 1L);
@@ -430,7 +461,7 @@ class UserServiceImplTest {
         User already = user(5L, "USER", User.STATUS_BANNED);
         already.setBanReason("历史违规");
         already.setTokenVersion(3);
-        when(userMapper.selectById(5L)).thenReturn(already);
+        when(userMapper.selectByIdForUpdate(5L)).thenReturn(already);
 
         UserInfoDTO dto = userService.ban(5L, "重复触发", 1L);
 
@@ -451,7 +482,7 @@ class UserServiceImplTest {
 
     @Test
     void ban_adminTarget_throws40001() {
-        when(userMapper.selectById(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(7L)).thenReturn(user(7L, "ADMIN", User.STATUS_ACTIVE));
 
         BizException e = assertThrows(BizException.class, () -> userService.ban(7L, "夺权", 1L));
 
@@ -462,7 +493,7 @@ class UserServiceImplTest {
 
     @Test
     void ban_missingUser_throws40401() {
-        when(userMapper.selectById(404L)).thenReturn(null);
+        when(userMapper.selectByIdForUpdate(404L)).thenReturn(null);
 
         BizException e = assertThrows(BizException.class, () -> userService.ban(404L, "x", 1L));
 
@@ -472,7 +503,7 @@ class UserServiceImplTest {
     /** SEC-03：Redis 写入失败必须抛 50001（由事务回滚），杜绝 DB 与网关封禁态分裂。 */
     @Test
     void ban_redisFailure_throws50001ToRollback() {
-        when(userMapper.selectById(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
+        when(userMapper.selectByIdForUpdate(5L)).thenReturn(user(5L, "USER", User.STATUS_ACTIVE));
         when(userMapper.update(isNull(), any())).thenReturn(1);
         doThrow(new RuntimeException("redis down"))
                 .when(valueOperations).set(anyString(), anyString());
@@ -488,7 +519,7 @@ class UserServiceImplTest {
         banned.setBanReason("刷屏");
         banned.setBannedAt(LocalDateTime.now());
         banned.setTokenVersion(2);
-        when(userMapper.selectById(5L)).thenReturn(banned);
+        when(userMapper.selectByIdForUpdate(5L)).thenReturn(banned);
 
         UserInfoDTO dto = userService.unban(5L);
 
@@ -519,7 +550,7 @@ class UserServiceImplTest {
 
     @Test
     void unban_missingUser_throws40401() {
-        when(userMapper.selectById(404L)).thenReturn(null);
+        when(userMapper.selectByIdForUpdate(404L)).thenReturn(null);
 
         BizException e = assertThrows(BizException.class, () -> userService.unban(404L));
 

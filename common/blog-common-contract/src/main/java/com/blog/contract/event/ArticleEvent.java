@@ -17,6 +17,12 @@ public class ArticleEvent {
 
     private Action action;
     private Long id;
+    /**
+     * 事件唯一标识（v2.1 起由 article-service buildEvent 分配 UUID，v2.0/旧消息为 null）：
+     * 消费方（notification 等）以 (userId, eventId) 做二级幂等，区分同一文章多轮
+     * 违规下架（每轮新 eventId），同 eventId 重放仍幂等跳过。
+     */
+    private String eventId;
     private String title;
     private String summary;
     private String content;

@@ -11,8 +11,11 @@ import com.blog.search.entity.ArticleDocument;
 import com.blog.search.service.ArticleIndexService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.boot.ApplicationArguments;
+import org.springframework.boot.ApplicationRunner;
 import org.springframework.data.elasticsearch.client.elc.NativeQuery;
 import org.springframework.data.elasticsearch.core.ElasticsearchOperations;
+import org.springframework.data.elasticsearch.core.IndexOperations;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -29,12 +32,14 @@ import java.util.List;
  *         <li>权威查询异常或响应异常 → 严格抛出异常交由 RabbitMQ 指数重试并路由至 {@code search.dlq}，绝不降级写入旧事件。</li>
  *       </ul>
  *   </li>
+ *   <li>P1-13：写入/删除/重建前先 {@link #ensureIndexExists()} 自动建索引（按 ArticleDocument 映射），
+ *       全新 ES 空库 reindex 不再必败，删除对缺失索引幂等；启动阶段可选初始化（异常告警不阻断服务启动）。</li>
  * </ul>
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
-public class ArticleIndexServiceImpl implements ArticleIndexService {
+public class ArticleIndexServiceImpl implements ArticleIndexService, ApplicationRunner {
 
     /** 契约要求：全量重建分页拉取 size=50 */
     private static final int REINDEX_PAGE_SIZE = 50;
@@ -42,6 +47,31 @@ public class ArticleIndexServiceImpl implements ArticleIndexService {
 
     private final ElasticsearchOperations elasticsearchOperations;
     private final ArticleInternalClient articleInternalClient;
+
+    /** P1-13：启动阶段可选初始化索引；失败仅告警，不阻断服务启动（首次同步/重建时自动重试）。 */
+    @Override
+    public void run(ApplicationArguments args) {
+        try {
+            boolean created = ensureIndexExists();
+            log.info("ES 索引启动检查完成: index={}, created={}", ArticleDocument.class.getSimpleName(), created);
+        } catch (Exception e) {
+            log.warn("ES 索引启动初始化失败（不阻断启动，写入/重建时会自动重试）: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * P1-13：确保索引存在——缺失时按 {@link ArticleDocument} 注解映射创建
+     * （避免动态 mapping 退化），返回是否本次新建。
+     */
+    boolean ensureIndexExists() {
+        IndexOperations indexOps = elasticsearchOperations.indexOps(ArticleDocument.class);
+        if (indexOps.exists()) {
+            return false;
+        }
+        indexOps.createWithMapping();
+        log.info("ES 索引缺失，已按 ArticleDocument 映射创建");
+        return true;
+    }
 
     @Override
     public void syncFromEvent(ArticleEvent event) {
@@ -74,6 +104,8 @@ public class ArticleIndexServiceImpl implements ArticleIndexService {
             return;
         }
 
+        // P1-13：写入前确保索引存在（全新 ES 首条同步不再因缺索引失败）
+        ensureIndexExists();
         // 以权威 DTO 写入索引（避免陈旧事件内容覆盖最新正文或标题）
         ArticleDocument doc = ArticleDocument.from(authoritative);
         if (doc.getUpdatedAt() == null) {
@@ -91,12 +123,20 @@ public class ArticleIndexServiceImpl implements ArticleIndexService {
 
     @Override
     public void delete(Long articleId) {
+        // P1-13：索引不存在时幂等返回，避免 NoSuchIndexException 干扰 MQ 重试判定
+        IndexOperations indexOps = elasticsearchOperations.indexOps(ArticleDocument.class);
+        if (!indexOps.exists()) {
+            log.info("ES 索引尚不存在，幂等跳过删除: id={}", articleId);
+            return;
+        }
         elasticsearchOperations.delete(String.valueOf(articleId), ArticleDocument.class);
         log.info("索引已删除: id={}", articleId);
     }
 
     @Override
     public int reindex() {
+        // P1-13：先确保索引存在；本次新建的空索引无需再执行 matchAll 清空
+        boolean created = ensureIndexExists();
         List<ArticleIndexDTO> all = new ArrayList<>();
         int page = 1;
         while (true) {
@@ -114,9 +154,11 @@ public class ArticleIndexServiceImpl implements ArticleIndexService {
             }
             page++;
         }
-        elasticsearchOperations.delete(NativeQuery.builder()
-                .withQuery(q -> q.matchAll(m -> m))
-                .build(), ArticleDocument.class);
+        if (!created) {
+            elasticsearchOperations.delete(NativeQuery.builder()
+                    .withQuery(q -> q.matchAll(m -> m))
+                    .build(), ArticleDocument.class);
+        }
         if (!all.isEmpty()) {
             elasticsearchOperations.save(all.stream().map(ArticleDocument::from).toList());
         }
