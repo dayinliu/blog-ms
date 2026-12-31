@@ -7,6 +7,12 @@ spring:
   cloud:
     nacos:
       server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+  servlet:
+    multipart:
+      # DM 私信图片上传（P1-11）：单文件 ≤6MB（≥5MB 需求留余量），整请求 ≤10MB；
+      # 超限由 DmExceptionHandler 统一映射 40001，不再落入 50001 兜底
+      max-file-size: 6MB
+      max-request-size: 10MB
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:3306/interaction_db?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false

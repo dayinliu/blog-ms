@@ -6,16 +6,16 @@
         <el-button :icon="Back" @click="router.push('/articles')">返回列表</el-button>
         <div class="editor-status">
           <el-tag v-if="articleId" :type="status === 'PUBLISHED' ? 'success' : 'info'">
-            {{ status === 'PUBLISHED' ? '已发布' : '草稿' }}
+            {{ statusLabel[status] || status }}
           </el-tag>
           <span v-else class="muted">新文章</span>
         </div>
         <div class="toolbar-spacer" />
-        <el-button :loading="saving" @click="save(false)">
-          <el-icon><Collection /></el-icon>&nbsp;保存草稿
+        <el-button v-if="canPublish" :loading="saving" @click="save(false)">
+          <el-icon><Collection /></el-icon>&nbsp;{{ status === 'DRAFT' ? '保存草稿' : '保存修改' }}
         </el-button>
         <el-button type="primary" :loading="saving" @click="save(true)">
-          <el-icon><Promotion /></el-icon>&nbsp;保存并发布
+          <el-icon><Promotion /></el-icon>&nbsp;{{ saveBtnText }}
         </el-button>
       </div>
 
@@ -116,7 +116,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Back } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
@@ -137,6 +137,9 @@ const articleId = computed(() => {
   const id = Number(Array.isArray(raw) ? raw[0] : raw)
   return Number.isInteger(id) && id > 0 ? id : null
 })
+
+/** 已加载/新建落地的文章 id：新建 replace 路由后避免 watch 重复加载 */
+const loadedId = ref(null)
 
 const form = reactive({
   title: '',
@@ -173,8 +176,11 @@ async function loadMeta() {
 
 async function loadArticle() {
   if (!articleId.value) return
+  const targetId = articleId.value
+  resetEditor()
   try {
-    const detail = await getArticleDetail(articleId.value)
+    const detail = await getArticleDetail(targetId)
+    if (articleId.value !== targetId) return
     form.title = detail.title || ''
     form.summary = detail.summary || ''
     form.categoryId = detail.categoryId ?? null
@@ -182,11 +188,38 @@ async function loadArticle() {
     form.coverUrl = detail.coverUrl || ''
     form.content = detail.content || ''
     status.value = detail.status || 'DRAFT'
+    loadedId.value = targetId
   } catch {
+    if (articleId.value !== targetId) return
     ElMessage.error('文章加载失败，可能已被删除')
     router.push('/articles')
   }
 }
+
+/** 切回新建态时完整重置表单与状态（路由复用组件实例） */
+function resetEditor() {
+  form.title = ''
+  form.summary = ''
+  form.categoryId = null
+  form.tags = []
+  form.coverUrl = ''
+  form.content = ''
+  status.value = 'DRAFT'
+  loadedId.value = null
+}
+
+watch(
+  () => route.params.id,
+  () => {
+    if (articleId.value) {
+      // 切换到另一篇文章：重载目标文章
+      if (articleId.value !== loadedId.value) loadArticle()
+    } else if (loadedId.value !== null) {
+      // 编辑态切回新建态：完整重置，防止复用上一篇文章内容
+      resetEditor()
+    }
+  }
+)
 
 function validate() {
   if (!form.title.trim()) {
@@ -211,7 +244,11 @@ function buildPayload() {
   }
 }
 
-/** saveAndPublish=true 时保存后接着发布 */
+const statusLabel = { DRAFT: '草稿', OFFLINE: '已撤下', PUBLISHED: '已发布', PENDING_REVIEW: '待复审', TAKEDOWN: '违规下架' }
+const canPublish = computed(() => ['DRAFT', 'OFFLINE'].includes(status.value))
+const saveBtnText = computed(() => canPublish.value ? '保存并发布' : '保存更新')
+
+/** saveAndPublish=true 时保存后接着发布（已发布文章仅更新，绝不重复发布） */
 async function save(saveAndPublish) {
   if (!validate()) return
   saving.value = true
@@ -221,15 +258,19 @@ async function save(saveAndPublish) {
       ? await updateArticle(articleId.value, buildPayload())
       : await createArticle(buildPayload())
     const savedId = saved?.id ?? articleId.value
-    if (saveAndPublish && savedId) {
+    // 已发布文章：仅保存更新，绝不再调用 /publish（重复发布会 409）
+    if (status.value === 'PUBLISHED') {
+      ElMessage.success('更新成功')
+    } else if (saveAndPublish && savedId && canPublish.value) {
       await publishArticle(savedId)
       ElMessage.success('发布成功')
+      status.value = 'PUBLISHED'
     } else {
       ElMessage.success('保存成功')
     }
-    status.value = saveAndPublish ? 'PUBLISHED' : status.value
     // 新建成功后把地址替换为编辑页，避免重复保存再建一篇
     if (!articleId.value && savedId) {
+      loadedId.value = savedId
       router.replace(`/articles/${savedId}/edit`)
     }
   } catch {
@@ -293,6 +334,7 @@ onMounted(() => {
 
 .editor-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-bottom: 16px;

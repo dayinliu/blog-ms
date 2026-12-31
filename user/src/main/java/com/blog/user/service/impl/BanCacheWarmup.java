@@ -23,6 +23,7 @@ import java.util.List;
  */
 @Slf4j
 @Component
+@org.springframework.core.annotation.Order(2)
 @RequiredArgsConstructor
 public class BanCacheWarmup implements ApplicationRunner {
 

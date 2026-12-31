@@ -5,6 +5,7 @@ import com.blog.common.core.ErrorCode;
 import com.blog.common.core.PageResult;
 import com.blog.common.core.UserContext;
 import com.blog.contract.dto.MediaDTO;
+import com.blog.media.config.MediaBucketInitializer;
 import com.blog.media.config.MinioProperties;
 import com.blog.media.entity.Media;
 import com.blog.media.mapper.MediaMapper;
@@ -17,8 +18,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.time.LocalDate;
@@ -36,7 +35,9 @@ import java.util.UUID;
  * （requireOwnerOrAdmin，非本人普通用户 40301）。</p>
  *
  * <p>上传校验：后缀白名单 jpg/jpeg/png/webp/gif + Content-Type 白名单 image/*（仅上述四类）+
- * 大小 ≤5MB，违规 40001；objectKey = yyyy/MM/{uuid}.{ext} 保证唯一。
+ * 大小 ≤5MB，违规 40001；内容安全校验统一复用 {@link ImageSecurityValidator}
+ * （P1-15：魔数 + 解码前尺寸/像素预算 + WebP 容器结构真实解码，防伪装与防 OOM）；
+ * objectKey = yyyy/MM/{uuid}.{ext} 保证唯一。
  * 删除先删 MinIO 对象再删库记录：MinIO 失败则整体失败（50001，库记录保留可重试）；
  * MinIO 中对象不存在时 removeObject 幂等成功。</p>
  */
@@ -61,6 +62,7 @@ public class MediaServiceImpl implements MediaService {
     private final MediaMapper mediaMapper;
     private final MinioClient minioClient;
     private final MinioProperties properties;
+    private final MediaBucketInitializer bucketInitializer;
 
     @Override
     public MediaDTO upload(MultipartFile file) {
@@ -91,9 +93,12 @@ public class MediaServiceImpl implements MediaService {
         } catch (Exception e) {
             throw BizException.badRequest("读取上传文件失败");
         }
-        if (!matchesImageMagic(bytes, normalizedMime) || !isValidDecodedImage(bytes, normalizedMime)) {
+        // P1-15：公开上传与私信私有上传统一安全校验链（含 WebP 真实容器/解码与解码前像素预算）
+        if (!ImageSecurityValidator.isAllowedImage(bytes, normalizedMime)) {
             throw BizException.badRequest("文件内容不是合法的 " + ext.toUpperCase() + " 图片");
         }
+        // P1-15：启动时 MinIO 暂不可达导致桶未建，可在上传时按需节流重试恢复
+        bucketInitializer.ensurePublicBucketReady();
         String objectKey = buildObjectKey(ext);
         try (InputStream in = new ByteArrayInputStream(bytes)) {
             minioClient.putObject(PutObjectArgs.builder()
@@ -173,44 +178,6 @@ public class MediaServiceImpl implements MediaService {
     }
 
     // ---------- 内部方法 ----------
-
-    /** SEC-06：校验图片真实魔数签名，防止伪装后缀/MIME 上传非图片内容。 */
-    static boolean matchesImageMagic(byte[] b, String mime) {
-        if (b == null || b.length < 4) {
-            return false;
-        }
-        return switch (mime) {
-            case "image/jpeg" -> (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF;
-            case "image/png" -> b.length >= 8
-                    && (b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G'
-                    && (b[4] & 0xFF) == 0x0D && (b[5] & 0xFF) == 0x0A
-                    && (b[6] & 0xFF) == 0x1A && (b[7] & 0xFF) == 0x0A;
-            case "image/gif" -> b.length >= 6
-                    && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8'
-                    && (b[4] == '7' || b[4] == '9') && b[5] == 'a';
-            case "image/webp" -> b.length >= 16
-                    && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
-                    && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P'
-                    && b[12] == 'V' && b[13] == 'P' && b[14] == '8';
-            default -> false;
-        };
-    }
-
-    /** SEC-06 加强：对 JPEG/PNG/GIF 执行真实 ImageIO 解码并限制最大像素尺寸，阻断仅伪造文件头的损坏/多态载荷。 */
-    static boolean isValidDecodedImage(byte[] b, String mime) {
-        if ("image/webp".equals(mime)) {
-            // JDK 标准 ImageIO 默认不内置 WebP 插件，魔数+VP8 块头已校验且长度合规
-            return b != null && b.length >= 16;
-        }
-        try (InputStream in = new ByteArrayInputStream(b)) {
-            BufferedImage img = ImageIO.read(in);
-            return img != null
-                    && img.getWidth() > 0 && img.getHeight() > 0
-                    && img.getWidth() <= 16384 && img.getHeight() <= 16384;
-        } catch (Exception e) {
-            return false;
-        }
-    }
 
     /** 文件名小写后缀（无后缀返回 null）。 */
     private String extension(String filename) {

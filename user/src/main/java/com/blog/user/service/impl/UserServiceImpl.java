@@ -144,16 +144,18 @@ public class UserServiceImpl implements UserService {
         if (passwordEncoder.matches(newPassword, user.getPassword())) {
             throw new BizException(ErrorCode.BAD_REQUEST, "请使用不同的新密码");
         }
-        int version = tokenVersionOf(user);
+        // P1-1：匹配条件用库内真实 token_version（兼容存量历史 0 值行），新值归一到 >=1 后递增
+        int dbVersion = user.getTokenVersion() == null ? 0 : user.getTokenVersion();
+        int nextVersion = tokenVersionOf(user) + 1;
         int changed = userMapper.update(null, new LambdaUpdateWrapper<User>()
                 .eq(User::getId, uid).eq(User::getRole, Roles.ADMIN)
-                .eq(User::getStatus, User.STATUS_ACTIVE).eq(User::getTokenVersion, version)
+                .eq(User::getStatus, User.STATUS_ACTIVE).eq(User::getTokenVersion, dbVersion)
                 .set(User::getPassword, passwordEncoder.encode(newPassword))
-                .set(User::getTokenVersion, version + 1));
+                .set(User::getTokenVersion, nextVersion));
         if (changed != 1) {
             throw new BizException(ErrorCode.BAD_REQUEST, "账号状态已变化，请重新登录");
         }
-        writeAuthStateStrict(uid, User.STATUS_ACTIVE, Roles.ADMIN, version + 1, null);
+        writeAuthStateStrict(uid, User.STATUS_ACTIVE, Roles.ADMIN, nextVersion, null);
         writeTokenMinIatStrict(uid, System.currentTimeMillis());
         clearLoginFail(user.getUsername());
     }
@@ -293,7 +295,15 @@ public class UserServiceImpl implements UserService {
         if (id == operatorId && !Roles.ADMIN.equals(role)) {
             throw new BizException(ErrorCode.BAD_REQUEST, "不能降级自己的角色");
         }
-        User user = requireUser(id);
+        // P1-3：事务内 FOR UPDATE 锁行读取权威记录，与 ban/unban 串行化，消除并发状态分裂
+        User user = userMapper.selectByIdForUpdate(id);
+        if (user == null) {
+            throw notFound();
+        }
+        // P1-3：封禁用户禁止提权为 ADMIN（业务预检）
+        if (Roles.ADMIN.equals(role) && !User.STATUS_ACTIVE.equals(statusOf(user))) {
+            throw new BizException(ErrorCode.BAD_REQUEST, "封禁用户不能提升为管理员");
+        }
         // R2-SEC-B02：事务内加行锁核查在任管理员列表，防止并发互降导致无管理员
         if (Roles.ADMIN.equals(user.getRole()) && Roles.USER.equals(role)) {
             List<Long> adminIds = userMapper.selectAdminIdsForUpdate();
@@ -306,11 +316,19 @@ public class UserServiceImpl implements UserService {
         int nextTv = roleChanged ? currentTv + 1 : currentTv;
 
         if (roleChanged) {
-            // R2-SEC-B02 / SEC-07：原子局部更新 role 与 token_version = token_version + 1，不覆盖 status/ban_reason
-            userMapper.update(null, new LambdaUpdateWrapper<User>()
+            // R2-SEC-B02 / SEC-07 / P1-3：原子局部更新 role 与 token_version（行锁内读改写），
+            // 不覆盖 ban_reason；提升为 ADMIN 时附加 ACTIVE 条件兜底防提权封禁用户
+            LambdaUpdateWrapper<User> update = new LambdaUpdateWrapper<User>()
                     .eq(User::getId, id)
                     .set(User::getRole, role)
-                    .setSql("token_version = token_version + 1"));
+                    .set(User::getTokenVersion, nextTv);
+            if (Roles.ADMIN.equals(role)) {
+                update.eq(User::getStatus, User.STATUS_ACTIVE);
+            }
+            int changed = userMapper.update(null, update);
+            if (changed != 1) {
+                throw new BizException(ErrorCode.BAD_REQUEST, "账号状态已变化，请刷新后重试");
+            }
             user.setRole(role);
             user.setTokenVersion(nextTv);
             // 同步权威鉴权态与兼容 min-iat，失败抛 50001 回滚事务
@@ -327,7 +345,11 @@ public class UserServiceImpl implements UserService {
         if (id == operatorId) {
             throw new BizException(ErrorCode.BAD_REQUEST, "不能封禁自己");
         }
-        User user = requireUser(id);
+        // P1-3：事务内 FOR UPDATE 锁行读取权威记录，与 updateRole/unban 串行化，消除并发状态分裂
+        User user = userMapper.selectByIdForUpdate(id);
+        if (user == null) {
+            throw notFound();
+        }
         if (Roles.ADMIN.equals(user.getRole())) {
             throw new BizException(ErrorCode.BAD_REQUEST, "不能封禁管理员账号");
         }
@@ -342,14 +364,15 @@ public class UserServiceImpl implements UserService {
         String finalReason = StringUtils.hasText(reason) ? reason.trim() : DEFAULT_BAN_REASON;
         LocalDateTime now = LocalDateTime.now();
         int nextTv = tokenVersionOf(user) + 1;
-        // R2-SEC-B02 / SEC-07：原子局部更新且带 role <> ADMIN 条件，防止并发提权后仍被封禁
+        // R2-SEC-B02 / SEC-07 / P1-3：原子局部更新且带 role <> ADMIN 条件，防止并发提权后仍被封禁；
+        // 行锁内直接写入计算后的 nextTv（兼容存量 <1 历史值归一），保证 DB 与 Redis 版本一致
         int updated = userMapper.update(null, new LambdaUpdateWrapper<User>()
                 .eq(User::getId, id)
                 .ne(User::getRole, Roles.ADMIN)
                 .set(User::getStatus, User.STATUS_BANNED)
                 .set(User::getBanReason, finalReason)
                 .set(User::getBannedAt, now)
-                .setSql("token_version = token_version + 1"));
+                .set(User::getTokenVersion, nextTv));
         if (updated == 0) {
             throw new BizException(ErrorCode.BAD_REQUEST, "不能封禁管理员账号");
         }
@@ -368,7 +391,11 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public UserInfoDTO unban(long id) {
-        User user = requireUser(id);
+        // P1-3：事务内 FOR UPDATE 锁行读取权威记录，与 updateRole/ban 串行化，消除并发状态分裂
+        User user = userMapper.selectByIdForUpdate(id);
+        if (user == null) {
+            throw notFound();
+        }
         int tv = tokenVersionOf(user);
         // SEC-07：原子局部更新解封字段，不覆盖并发修改的 role/token_version
         userMapper.update(null, new LambdaUpdateWrapper<User>()

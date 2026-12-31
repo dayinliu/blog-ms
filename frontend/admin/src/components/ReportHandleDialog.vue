@@ -2,7 +2,7 @@
   <el-dialog
     :model-value="visible"
     title="处置举报"
-    width="560px"
+    width="min(560px, 94vw)"
     :close-on-click-modal="false"
     @update:model-value="(v) => emit('update:visible', v)"
     @closed="resetForm"
@@ -10,8 +10,8 @@
     <div v-if="report" class="report-brief">
       <div class="brief-row">
         <span class="brief-label">举报类型</span>
-        <el-tag :type="report.targetType === 'ARTICLE' ? 'primary' : 'warning'" size="small">
-          {{ report.targetType === 'ARTICLE' ? '文章' : '评论' }}
+        <el-tag :type="targetTypeTag(report.targetType)" size="small">
+          {{ targetTypeText(report.targetType) }}
         </el-tag>
         <span class="brief-label brief-gap">理由</span>
         <el-tag type="danger" size="small" effect="plain">
@@ -19,7 +19,7 @@
         </el-tag>
       </div>
       <div v-if="report.targetTitle" class="brief-row">
-        <span class="brief-label">被举报{{ report.targetType === 'ARTICLE' ? '文章' : '内容' }}</span>
+        <span class="brief-label">被举报{{ targetTypeText(report.targetType) }}内容</span>
         <span class="brief-value">{{ report.targetTitle }}</span>
       </div>
       <div v-if="report.targetSnippet" class="brief-row">
@@ -84,6 +84,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { handleReport } from '@/api/admin'
+import { targetTypeText, targetTypeTag } from '@/utils/targetType'
 
 const props = defineProps({
   visible: { type: Boolean, default: false },
@@ -97,7 +98,16 @@ const form = reactive({ action: '', note: '' })
 
 /** 处置方式按举报目标类型展示（契约 v2.0 §3.7 action 白名单） */
 const actionOptions = computed(() => {
-  const isArticle = props.report?.targetType === 'ARTICLE'
+  const type = props.report?.targetType
+  // 私信举报：契约仅允许三个无内容处置动作，绝不出现 HIDE_COMMENT / HIDE_AND_BAN 等
+  if (type === 'MESSAGE') {
+    return [
+      { value: 'DISMISS', label: '忽略举报', hint: '内容无违规，忽略该举报并关闭举报单' },
+      { value: 'BAN_USER', label: '封禁作者', hint: '封禁被举报私信作者账号，禁止其登录与发言' },
+      { value: 'NONE', label: '仅记录备注', hint: '不做处置动作，仅保存处理备注并关闭举报单' }
+    ]
+  }
+  const isArticle = type === 'ARTICLE'
   return isArticle
     ? [
         { value: 'DISMISS', label: '忽略举报', hint: '内容无违规，忽略该举报并关闭举报单' },

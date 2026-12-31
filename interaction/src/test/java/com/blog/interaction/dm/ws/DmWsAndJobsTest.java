@@ -259,6 +259,65 @@ class DmWsAndJobsTest {
         assertThat(job.cleanupSingle(9L)).isTrue();
     }
 
+    @Test
+    void concurrentRegisterUnregister_keepsLiveSessionsAcquirableInRegistry() throws Exception {
+        // P1-12：高频并发注册/注销交错后，存活连接必须仍挂在 sessionsByUser 上
+        // （旧实现取列表引用与删空桶竞态会把连接孤立到 map 之外），tryAcquireInboundFrame 保持可用
+        DmWsAuthRevalidator revalidator = mock(DmWsAuthRevalidator.class);
+        DmWsSessionRegistry registry = new DmWsSessionRegistry(revalidator, 200);
+        DmWsAuthRevalidator.SessionIdentity id =
+                new DmWsAuthRevalidator.SessionIdentity(900L, "stormUser", "USER", 1,
+                        System.currentTimeMillis() + 600_000);
+
+        // 常驻连接：风暴结束后必须仍在注册表且能获取入站帧配额
+        WebSocketSession anchor = mockSession("anchor", id);
+        org.assertj.core.api.Assertions.assertThat(registry.register(anchor, id)).isTrue();
+
+        int stormSessions = 64;
+        int roundsPerSession = 200;
+        java.util.List<WebSocketSession> storm = new java.util.ArrayList<>();
+        for (int i = 0; i < stormSessions; i++) {
+            storm.add(mockSession("storm-" + i, id));
+        }
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<?>> workers = new java.util.ArrayList<>();
+        for (WebSocketSession s : storm) {
+            workers.add(pool.submit(() -> {
+                start.await();
+                for (int r = 0; r < roundsPerSession; r++) {
+                    if (!registry.register(s, id)) {
+                        throw new IllegalStateException("register 被拒绝（未超上限）sessionId=" + s.getId());
+                    }
+                    registry.unregister(s);
+                }
+                return null;
+            }));
+        }
+        // 并发读者：模拟推送线程并发扫描注册表
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.Future<?> reader = pool.submit(() -> {
+            start.await();
+            while (!stop.get()) {
+                registry.activeConnectionCount(900L);
+            }
+            return null;
+        });
+
+        start.countDown();
+        for (java.util.concurrent.Future<?> f : workers) {
+            f.get(60, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        stop.set(true);
+        reader.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        pool.shutdown();
+
+        // 全部风暴会话均已注销，仅剩 anchor 一条存活连接
+        org.assertj.core.api.Assertions.assertThat(registry.activeConnectionCount(900L)).isEqualTo(1);
+        // anchor 从未被注销：必须仍可获取入站帧配额（未被孤立）
+        org.assertj.core.api.Assertions.assertThat(registry.tryAcquireInboundFrame(anchor)).isTrue();
+    }
+
     private static WebSocketSession mockSession(String id, DmWsAuthRevalidator.SessionIdentity identity) {
         WebSocketSession s = mock(WebSocketSession.class);
         when(s.getId()).thenReturn(id);

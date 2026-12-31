@@ -125,6 +125,13 @@ class InteractionServiceImplReportTest {
         dto.setId(id);
         dto.setAuthorId(authorId);
         dto.setTitle(title);
+        dto.setStatus("PUBLISHED");
+        return dto;
+    }
+
+    private static ArticleIndexDTO article(long id, long authorId, String title, String status) {
+        ArticleIndexDTO dto = article(id, authorId, title);
+        dto.setStatus(status);
         return dto;
     }
 
@@ -163,7 +170,7 @@ class InteractionServiceImplReportTest {
         loginAsUser();
         when(articleInternalClient.getById(TARGET_ID))
                 .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
-        when(contentReportMapper.selectCount(any())).thenReturn(0L);
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of());
         when(contentReportMapper.insert(any(ContentReport.class))).thenReturn(1);
         stubUsersFound();
 
@@ -190,7 +197,7 @@ class InteractionServiceImplReportTest {
         loginAsUser();
         when(commentInternalClient.getById(9L))
                 .thenReturn(Result.ok(new CommentMetaDTO(9L, TARGET_ID, TARGET_AUTHOR_ID, "spammy words", "APPROVED")));
-        when(contentReportMapper.selectCount(any())).thenReturn(0L);
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "COMMENT", 9L)).thenReturn(List.of());
         when(contentReportMapper.insert(any(ContentReport.class))).thenReturn(1);
         stubUsersFound();
 
@@ -208,7 +215,7 @@ class InteractionServiceImplReportTest {
         loginAsUser();
         when(articleInternalClient.getById(TARGET_ID))
                 .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
-        when(contentReportMapper.selectCount(any())).thenReturn(0L);
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of());
         when(contentReportMapper.insert(any(ContentReport.class))).thenReturn(1);
         stubUsersFound();
 
@@ -290,12 +297,49 @@ class InteractionServiceImplReportTest {
         verify(contentReportMapper, never()).insert(any(ContentReport.class));
     }
 
+    // ------------------------------------------------ P1-5：目标状态门禁
+
+    @Test
+    void createReport_nonPublishedArticleBlocked_with40401() {
+        loginAsUser();
+        for (String hidden : List.of("DRAFT", "OFFLINE", "TAKEDOWN", "PENDING_REVIEW")) {
+            when(articleInternalClient.getById(TARGET_ID))
+                    .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post", hidden)));
+
+            assertThatThrownBy(() -> interactionService.createReport(reportRequest("ARTICLE", TARGET_ID, "SPAM")))
+                    .as("文章状态 %s 必须禁止举报", hidden)
+                    .isInstanceOf(BizException.class)
+                    .extracting(e -> ((BizException) e).getCode())
+                    .isEqualTo(40401);
+        }
+        verify(contentReportMapper, never()).insert(any(ContentReport.class));
+    }
+
+    @Test
+    void createReport_nonApprovedCommentBlocked_with40401() {
+        loginAsUser();
+        for (String hidden : List.of("PENDING", "REJECTED")) {
+            when(commentInternalClient.getById(9L))
+                    .thenReturn(Result.ok(new CommentMetaDTO(9L, TARGET_ID, TARGET_AUTHOR_ID, "x", hidden)));
+
+            assertThatThrownBy(() -> interactionService.createReport(reportRequest("COMMENT", 9L, "SPAM")))
+                    .as("评论状态 %s 必须禁止举报", hidden)
+                    .isInstanceOf(BizException.class)
+                    .extracting(e -> ((BizException) e).getCode())
+                    .isEqualTo(40401);
+        }
+        verify(contentReportMapper, never()).insert(any(ContentReport.class));
+    }
+
+    // ------------------------------------------------ P1-10：全类型举报并发防重
+
     @Test
     void createReport_duplicatePendingRejected40901() {
         loginAsUser();
         when(articleInternalClient.getById(TARGET_ID))
                 .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
-        when(contentReportMapper.selectCount(any())).thenReturn(1L);
+        // FOR UPDATE 当前读命中在途 PENDING 举报
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of(1L));
 
         assertThatThrownBy(() -> interactionService.createReport(reportRequest("ARTICLE", TARGET_ID, "SPAM")))
                 .isInstanceOf(BizException.class)
@@ -306,12 +350,27 @@ class InteractionServiceImplReportTest {
     }
 
     @Test
+    void createReport_processingReportAlsoBlocksDuplicate() {
+        // P1-10：PROCESSING 期间同样拒绝重复举报（此前仅拦截 PENDING）
+        loginAsUser();
+        when(articleInternalClient.getById(TARGET_ID))
+                .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of(88L));
+
+        assertThatThrownBy(() -> interactionService.createReport(reportRequest("ARTICLE", TARGET_ID, "SPAM")))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).getCode())
+                .isEqualTo(40901);
+        verify(contentReportMapper, never()).insert(any(ContentReport.class));
+    }
+
+    @Test
     void createReport_handledReportDoesNotBlockNewSubmission() {
         loginAsUser();
         when(articleInternalClient.getById(TARGET_ID))
                 .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
-        // 第一次调用：同目标 PENDING=0；再次举报（历史已 DISMISSED）时也放行
-        when(contentReportMapper.selectCount(any())).thenReturn(0L);
+        // 历史举报已 DISMISSED：FOR UPDATE 当前读不返回在途记录，放行新建
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of());
         when(contentReportMapper.insert(any(ContentReport.class))).thenReturn(1);
         stubUsersFound();
 
@@ -326,7 +385,7 @@ class InteractionServiceImplReportTest {
         loginAsUser();
         when(articleInternalClient.getById(TARGET_ID))
                 .thenReturn(Result.ok(article(TARGET_ID, TARGET_AUTHOR_ID, "Bad Post")));
-        when(contentReportMapper.selectCount(any())).thenReturn(0L);
+        when(contentReportMapper.lockInFlightReportIds(USER_ID, "ARTICLE", TARGET_ID)).thenReturn(List.of());
         when(contentReportMapper.insert(any(ContentReport.class))).thenReturn(1);
         stubUsersFound();
 

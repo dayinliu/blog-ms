@@ -11,7 +11,7 @@
 
 1. 从 main 建分支，通过 PR 记录影响、测试、迁移和回退方案。执行 `mvn -B -ntp clean verify`，运行 `./docker/dockerfiles/build-images.ps1 -Plan` 检查 11 个镜像。CI 验证不得使用生产凭据。
 2. 对已合并的提交打附注标签 `vX.Y.Z`，禁止覆盖旧标签。在干净的标签检出目录重新验证并执行 `./docker/dockerfiles/build-images.ps1 -Version vX.Y.Z`。将应用镜像推入私有仓库，记录每个服务的不可变摘要。脚本本身只构建。
-3. 用隔离数据和独立密钥在预发布环境验证同一组摘要，检查登录、读取、写入、上传及回退。先做兼容旧程序的增量迁移，删除旧字段另排版本。
+3. 用隔离数据和独立密钥在预发布环境验证同一组摘要，检查登录、读取、写入、上传及回退。先做兼容旧程序的增量迁移，删除旧字段另排版本。`fix/audit-p0-p1-fixes` 批次的增量迁移硬顺序与容器补验项见 [DEFERRED-VERIFICATION.md](DEFERRED-VERIFICATION.md)。
 4. 生产部署作业应从 main 手动发起，声明 `environment: production`，核对标签属于 main，审核镜像清单、备份和上一版摘要。GitHub 环境规则只约束引用该环境的作业。普通 push、PR 和标签不应直接操作生产。
 5. 按依赖顺序只替换变更的应用服务。检查容器健康、服务注册、错误率和延迟。在 PowerShell 7 执行 `./ops/check-site.ps1 -BaseUrl https://example.org`，替换为实际站点。脚本仅检查首页、入口 JS 和公开列表，不验证登录或写入。
 

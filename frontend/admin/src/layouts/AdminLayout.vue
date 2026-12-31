@@ -1,7 +1,7 @@
 <template>
   <el-container class="admin-layout">
     <!-- 左侧导航栏 -->
-    <el-aside width="220px" class="admin-aside">
+    <el-aside ref="sidebar" width="220px" class="admin-aside">
       <div class="brand">
         <span class="brand-badge">A</span>
         <span class="brand-text">blog-ms 管理端</span>
@@ -122,6 +122,15 @@ watch(
 // 举报处置页/看板快捷处置成功后广播，实时刷新红点
 window.addEventListener('reports:changed', loadPendingReports)
 
+const sidebar = ref(null)
+function revealActiveMenu() {
+  const nav = sidebar.value?.$el
+  if (nav && nav.scrollWidth > nav.clientWidth) {
+    nav.querySelector('.el-menu-item.is-active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+}
+onMounted(revealActiveMenu)
+watch(activeMenu, revealActiveMenu, { flush: 'post' })
 onMounted(loadPendingReports)
 
 onBeforeUnmount(() => {
@@ -246,5 +255,16 @@ async function onCommand(command) {
 .admin-main {
   background: #f0f2f5;
   overflow-y: auto;
+}
+@media (max-width: 720px) {
+  .admin-layout { flex-direction: column; }
+  .admin-aside { width: 100%; overflow-x: auto; }
+  .brand { display: none; }
+  .admin-menu { display: flex; width: max-content; }
+  .admin-menu :deep(.el-menu-item) { height: 44px; padding: 0 12px; }
+  .admin-main-wrap { min-height: 0; }
+  .admin-main { padding: 10px; }
+  .admin-main :deep(.page-card) { padding: 12px; }
+  .admin-main :deep(.pager) { justify-content: flex-start; overflow-x: auto; }
 }
 </style>

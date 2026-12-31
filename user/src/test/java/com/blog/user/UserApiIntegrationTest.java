@@ -78,6 +78,27 @@ class UserApiIntegrationTest {
         org.mockito.Mockito.verify(redisTemplate.opsForValue()).set("user:auth:" + uid, "ACTIVE|ADMIN|2|");
     }
 
+    /**
+     * P1-1：存量历史引导管理员 token_version=0（旧版建号缺陷）也能直接改密——
+     * 匹配条件使用库内真实值 0，新版本归一递增为 2，不再报"账号状态已变化"。
+     */
+    @Test
+    void legacyBootstrapAdminWithZeroTokenVersion_canChangePassword() throws Exception {
+        long uid = ensureUser("legacy-tv0-" + System.nanoTime(), "legacy123", "ADMIN");
+        User row = userMapper.selectById(uid);
+        row.setTokenVersion(0);
+        userMapper.updateById(row);
+        assertEquals(0, userMapper.selectById(uid).getTokenVersion());
+
+        // 错误密码仍被拒
+        changePassword(uid, "ADMIN", "wrong", "newpass123", 40001);
+        // 正确密码改密成功
+        changePassword(uid, "ADMIN", "legacy123", "newpass123", 0);
+        User after = userMapper.selectById(uid);
+        assertEquals(2, after.getTokenVersion());
+        assertTrue(passwordEncoder.matches("newpass123", after.getPassword()));
+    }
+
     @BeforeEach
     @SuppressWarnings("unchecked")
     void seed() {

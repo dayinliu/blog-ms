@@ -51,6 +51,12 @@ import static org.mockito.Mockito.when;
  */
 @ExtendWith(MockitoExtension.class)
 class NotificationServiceImplTest {
+    @Test
+    void truncationRespectsUnicodeCodePoints() {
+        String emoji = "🌱";
+        assertEquals(emoji.repeat(254) + "…", NotificationServiceImpl.safeTitle(emoji.repeat(256)));
+        assertEquals(emoji.repeat(1000), NotificationServiceImpl.safeContent(emoji.repeat(1001)));
+    }
 
     private static final LocalDateTime CREATED_AT = LocalDateTime.of(2026, 12, 26, 10, 0, 0);
 
@@ -540,6 +546,127 @@ class NotificationServiceImplTest {
             service.onArticleTakedown(noAuthor);
 
             verifyNoInteractions(notificationMapper);
+        }
+
+        // ---------- P1-14：eventId 二级幂等（二次下架不被吞，同 eventId 重放跳过） ----------
+
+        @Test
+        void takedown_withEventId_persistsEventId() {
+            ArticleEvent event = articleEvent(42L, "违规文章", null, 9L);
+            event.setAction(ArticleEvent.Action.TAKEDOWN);
+            event.setReason("涉及违规内容");
+            event.setEventId("evt-aaa");
+            when(notificationMapper.selectByUserEvent(9L, "evt-aaa")).thenReturn(null);
+
+            service.onArticleTakedown(event);
+
+            ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+            verify(notificationMapper).insert(captor.capture());
+            assertEquals("evt-aaa", captor.getValue().getEventId());
+        }
+
+        @Test
+        void takedown_sameEventIdReplay_isIdempotentSkipped() {
+            ArticleEvent event = articleEvent(42L, "违规文章", null, 9L);
+            event.setAction(ArticleEvent.Action.TAKEDOWN);
+            event.setReason("涉及违规内容");
+            event.setEventId("evt-aaa");
+            when(notificationMapper.selectByUserEvent(9L, "evt-aaa"))
+                    .thenReturn(notification(70L, "TAKEDOWN", "已存在", 42L, false));
+
+            service.onArticleTakedown(event);
+
+            verify(notificationMapper, never()).insert(any(Notification.class));
+            // 二级幂等命中后不再走三元组查询与 insert
+            verify(notificationMapper, never()).selectByIdempotencyKey(any(), any(), any(), any());
+        }
+
+        @Test
+        void takedown_secondViolationNewEventId_writesSecondNotice() {
+            // 第一次下架（evt-1）写入成功
+            ArticleEvent first = articleEvent(42L, "违规文章", null, 9L);
+            first.setAction(ArticleEvent.Action.TAKEDOWN);
+            first.setReason("第一次违规");
+            first.setEventId("evt-1");
+            when(notificationMapper.selectByUserEvent(9L, "evt-1")).thenReturn(null);
+            service.onArticleTakedown(first);
+
+            // 整改后二次违规再次下架：新 eventId evt-2，三元组相同但必须写入第二条通知
+            ArticleEvent second = articleEvent(42L, "违规文章", null, 9L);
+            second.setAction(ArticleEvent.Action.TAKEDOWN);
+            second.setReason("第二次违规");
+            second.setEventId("evt-2");
+            when(notificationMapper.selectByUserEvent(9L, "evt-2")).thenReturn(null);
+            service.onArticleTakedown(second);
+            // 第一次写入后旧键已存在，按该键查询会误吞第二次通知。
+            verify(notificationMapper, never()).selectByIdempotencyKey(any(), any(), any(), any());
+
+            ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+            verify(notificationMapper, times(2)).insert(captor.capture());
+            assertEquals(List.of("evt-1", "evt-2"),
+                    captor.getAllValues().stream().map(Notification::getEventId).toList());
+            assertTrue(captor.getAllValues().get(1).getContent().contains("第二次违规"));
+        }
+
+        @Test
+        void takedown_legacyNullEventId_keepsTupleDedupWithoutEventLookup() {
+            ArticleEvent event = articleEvent(42L, "违规文章", null, 9L);
+            event.setAction(ArticleEvent.Action.TAKEDOWN);
+            when(notificationMapper.selectByIdempotencyKey(9L, "TAKEDOWN", 42L, null)).thenReturn(null);
+
+            service.onArticleTakedown(event);
+
+            verify(notificationMapper, never()).selectByUserEvent(any(), any());
+            ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+            verify(notificationMapper).insert(captor.capture());
+            assertNull(captor.getValue().getEventId());
+        }
+
+        // ---------- P0-2：title/content 超列宽安全截断 ----------
+
+        @Test
+        void takedown_overlongTitle_truncatedTo255WithEllipsis() {
+            ArticleEvent event = articleEvent(42L, "标".repeat(300), null, 9L);
+            event.setAction(ArticleEvent.Action.TAKEDOWN);
+            event.setReason("r".repeat(1200));
+            when(notificationMapper.selectByIdempotencyKey(9L, "TAKEDOWN", 42L, null)).thenReturn(null);
+
+            service.onArticleTakedown(event);
+
+            ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+            verify(notificationMapper).insert(captor.capture());
+            Notification saved = captor.getValue();
+            assertEquals(255, saved.getTitle().length());
+            assertTrue(saved.getTitle().endsWith("…"));
+            assertEquals(NotificationServiceImpl.MAX_TITLE_LENGTH, NotificationServiceImpl.safeTitle(saved.getTitle()).length());
+            assertEquals(1000, saved.getContent().length());
+        }
+
+        @Test
+        void published_120CharTitleWith50CharNickname_assemblesWithin255() {
+            // P0-2 回归：50 字昵称 + 120 字标题拼装「昵称 发布了新文章：《标题》」共 179 字符 ≤ 255 正常入库
+            ArticleEvent event = articleEvent(42L, "题".repeat(120), "摘", 9L);
+            event.setAuthorNickname("昵".repeat(50));
+            when(interactionInternalClient.listFollowerIds(9L)).thenReturn(Result.ok(List.of(1L)));
+            when(notificationMapper.selectByIdempotencyKey(eq(1L), eq("ARTICLE"), eq(42L), eq(9L))).thenReturn(null);
+
+            service.onArticlePublished(event);
+
+            ArgumentCaptor<Notification> captor = ArgumentCaptor.forClass(Notification.class);
+            verify(notificationMapper).insert(captor.capture());
+            String title = captor.getValue().getTitle();
+            assertEquals(180, title.length());
+            assertTrue(title.length() <= NotificationServiceImpl.MAX_TITLE_LENGTH);
+            assertEquals("昵".repeat(50) + " 发布了新文章：《" + "题".repeat(120) + "》", title);
+        }
+
+        @Test
+        void safeTitle_helpers() {
+            assertNull(NotificationServiceImpl.safeContent(null));
+            assertEquals("", NotificationServiceImpl.safeTitle(null));
+            assertEquals("ab", NotificationServiceImpl.safeTitle("ab"));
+            assertEquals("x".repeat(1000), NotificationServiceImpl.safeContent("x".repeat(1200)));
+            assertEquals(255, NotificationServiceImpl.safeTitle("超".repeat(260)).length());
         }
     }
 

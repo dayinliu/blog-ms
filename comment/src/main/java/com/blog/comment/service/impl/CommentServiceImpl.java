@@ -2,6 +2,7 @@ package com.blog.comment.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.blog.comment.dto.CommentCreateRequest;
 import com.blog.comment.dto.CommentDTO;
 import com.blog.comment.entity.Comment;
@@ -54,6 +55,7 @@ public class CommentServiceImpl implements CommentService {
         UserContext.UserPrincipal user = UserContext.require();
         validateContent(request.getContent());
         ArticleIndexDTO article = loadArticleRequired(request.getArticleId());
+        requirePublishedArticle(article);
         Comment parent = checkParent(request.getParentId(), request.getArticleId());
 
         Comment comment = new Comment();
@@ -83,9 +85,13 @@ public class CommentServiceImpl implements CommentService {
         int pageNo = Math.max(1, page);
         int pageSize = Math.min(Math.max(1, size), MAX_PAGE_SIZE);
 
-        long total = commentMapper.selectCount(approvedOfArticle(articleId));
-        List<Comment> tops = commentMapper.selectList(approvedOfArticle(articleId)
-                .isNull(Comment::getParentId)
+        // P1-5：非 PUBLISHED 文章的评论树仅作者/管理员可读，其余按 40401 防存在性探测
+        ArticleIndexDTO article = loadArticleRequired(articleId);
+        requireVisibleArticle(article);
+
+        // P1-9：total 只统计顶级评论，与分页列表口径一致
+        long total = commentMapper.selectCount(topLevelApprovedOf(articleId));
+        List<Comment> tops = commentMapper.selectList(topLevelApprovedOf(articleId)
                 .orderByAsc(Comment::getCreatedAt)
                 .orderByAsc(Comment::getId)
                 .last("LIMIT " + pageSize + " OFFSET " + (long) (pageNo - 1) * pageSize));
@@ -127,6 +133,8 @@ public class CommentServiceImpl implements CommentService {
             throw BizException.forbidden("只能删除自己的评论");
         }
         commentMapper.deleteById(id);
+        // P1-9：级联逻辑删除全部子孙回复，避免孤儿回复残留进树/计数
+        cascadeDescendants(id, true);
         eventPublisher.publish(buildEvent(CommentEvent.Action.DELETED, comment,
                 loadArticleMetaLenient(comment.getArticleId()), userEnricher.displayNameOf(comment.getUserId()),
                 approvedCountOf(comment.getArticleId())));
@@ -181,6 +189,8 @@ public class CommentServiceImpl implements CommentService {
         Comment comment = requireComment(id);
         comment.setStatus(CommentStatus.REJECTED);
         commentMapper.updateById(comment);
+        // P1-9：级联隐藏 APPROVED 子孙回复，保证文章 comment_count 与前端评论树可见数严格一致
+        cascadeDescendants(id, false);
         // 隐藏评论同样发事件：article-service 按最新 APPROVED 总数覆盖 comment_count（移出计数）
         eventPublisher.publish(buildEvent(CommentEvent.Action.HIDDEN, comment,
                 loadArticleMetaLenient(comment.getArticleId()), userEnricher.displayNameOf(comment.getUserId()),
@@ -203,6 +213,7 @@ public class CommentServiceImpl implements CommentService {
         wrapper.select("article_id", "COUNT(*) AS cnt")
                 .in("article_id", articleIds)
                 .eq("status", CommentStatus.APPROVED)
+                .apply(visibleIdsSql(articleIds.size()), articleIds.toArray())
                 .groupBy("article_id");
         List<Map<String, Object>> rows = commentMapper.selectMaps(wrapper);
 
@@ -231,16 +242,91 @@ public class CommentServiceImpl implements CommentService {
 
     // ---------------------------------------------------------------- helpers
 
+    /** 从指定文章的可见根节点向下遍历，排除历史数据中任意深度的断链回复。 */
+    static String visibleIdsSql(int size) {
+        String ids = java.util.stream.IntStream.range(0, size)
+                .mapToObj(i -> "{" + i + "}").collect(java.util.stream.Collectors.joining(","));
+        return """
+                id IN (WITH RECURSIVE visible AS (
+                    SELECT id, article_id FROM comment
+                    WHERE parent_id IS NULL AND deleted = 0 AND status = 'APPROVED'
+                      AND article_id IN (%s)
+                    UNION ALL
+                    SELECT c.id, c.article_id FROM comment c
+                    JOIN visible v ON c.parent_id = v.id AND c.article_id = v.article_id
+                    WHERE c.deleted = 0 AND c.status = 'APPROVED'
+                ) SELECT id FROM visible)
+                """.formatted(ids);
+    }
+
     private LambdaQueryWrapper<Comment> approvedOfArticle(Long articleId) {
         return new LambdaQueryWrapper<Comment>()
                 .eq(Comment::getArticleId, articleId)
                 .eq(Comment::getStatus, CommentStatus.APPROVED);
     }
 
-    /** 当前文章最新 APPROVED（未删除）评论总数：事件幂等覆盖的基准值。 */
+    /** 顶级评论口径（P1-9）：total 与分页列表共用，只统计 parent_id IS NULL 的 APPROVED 评论。 */
+    private LambdaQueryWrapper<Comment> topLevelApprovedOf(Long articleId) {
+        return approvedOfArticle(articleId).isNull(Comment::getParentId);
+    }
+
+    /** 事件计数与批量统计使用相同的根节点可达条件。 */
+    private LambdaQueryWrapper<Comment> visibleApprovedOf(Long articleId) {
+        return approvedOfArticle(articleId)
+                .apply(visibleIdsSql(1), articleId);
+    }
+
+    /** 当前文章评论树真实可见的 APPROVED 总数：事件幂等覆盖的基准值（P1-9 排除孤儿回复）。 */
     private long approvedCountOf(Long articleId) {
-        Long count = commentMapper.selectCount(approvedOfArticle(articleId));
+        Long count = commentMapper.selectCount(visibleApprovedOf(articleId));
         return count == null ? 0L : count;
+    }
+
+    /**
+     * P1-9：级联处理子孙回复。删除走逻辑删除；隐藏仅改 APPROVED → REJECTED。
+     * 逐层向下扩散直至无更多子级，确保各层计数与树展示一致。
+     */
+    private void cascadeDescendants(Long rootId, boolean delete) {
+        List<Long> frontier = rootId == null ? List.of() : List.of(rootId);
+        while (!frontier.isEmpty()) {
+            List<Comment> children = commentMapper.selectList(new LambdaQueryWrapper<Comment>()
+                    .in(Comment::getParentId, frontier)
+                    .select(Comment::getId));
+            if (children == null || children.isEmpty()) {
+                return;
+            }
+            List<Long> childIds = children.stream().map(Comment::getId).toList();
+            if (delete) {
+                commentMapper.delete(new LambdaQueryWrapper<Comment>().in(Comment::getId, childIds));
+            } else {
+                commentMapper.update(null, new LambdaUpdateWrapper<Comment>()
+                        .in(Comment::getId, childIds)
+                        .eq(Comment::getStatus, CommentStatus.APPROVED)
+                        .set(Comment::getStatus, CommentStatus.REJECTED)
+                        .set(Comment::getUpdatedAt, LocalDateTime.now()));
+            }
+            frontier = childIds;
+        }
+    }
+
+    /** P1-5：文章必须为 PUBLISHED 才允许写入互动（评论/点赞/收藏/举报），否则 40401。 */
+    private void requirePublishedArticle(ArticleIndexDTO article) {
+        if (!"PUBLISHED".equalsIgnoreCase(article.getStatus())) {
+            throw BizException.notFound("文章不存在");
+        }
+    }
+
+    /** P1-5：非 PUBLISHED 文章的评论树仅作者或管理员可见，其余按 40401 防存在性探测。 */
+    private void requireVisibleArticle(ArticleIndexDTO article) {
+        if ("PUBLISHED".equalsIgnoreCase(article.getStatus())) {
+            return;
+        }
+        UserContext.UserPrincipal user = UserContext.get();
+        boolean privileged = user != null
+                && (user.isAdmin() || Objects.equals(user.id(), article.getAuthorId()));
+        if (!privileged) {
+            throw BizException.notFound("文章不存在");
+        }
     }
 
     /** 组装契约 v2.0 全字段 CommentEvent（含 articleAuthorId/parentId/replyToUserId/最新评论总数）。 */
@@ -270,7 +356,7 @@ public class CommentServiceImpl implements CommentService {
         }
     }
 
-    /** 校验父评论：存在且属于同一文章；返回父评论实体（用于默认 replyToUserId），parentId 为空返回 null。 */
+    /** 校验父评论：存在、属于同一文章且为 APPROVED（P1-9 禁回复未过审/被驳回评论）；返回父评论实体，parentId 为空返回 null。 */
     private Comment checkParent(Long parentId, Long articleId) {
         if (parentId == null) {
             return null;
@@ -281,6 +367,9 @@ public class CommentServiceImpl implements CommentService {
         }
         if (!Objects.equals(parent.getArticleId(), articleId)) {
             throw BizException.badRequest("父评论不属于该文章");
+        }
+        if (!CommentStatus.APPROVED.equals(parent.getStatus())) {
+            throw BizException.badRequest("该评论当前不可回复");
         }
         return parent;
     }

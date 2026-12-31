@@ -106,6 +106,7 @@ class InteractionServiceDmIntegrationTest {
         UserContext.set(new UserContext.UserPrincipal(B, "userB", "USER"));
         UserInfoDTO target = new UserInfoDTO();
         target.setId(A);
+        target.setStatus("ACTIVE");
         when(userClient.getById(A)).thenReturn(Result.ok(target));
 
         DmConversation conv = new DmConversation();
@@ -247,6 +248,7 @@ class InteractionServiceDmIntegrationTest {
         // follow 遇死锁重试成功
         UserInfoDTO target = new UserInfoDTO();
         target.setId(A);
+        target.setStatus("ACTIVE");
         when(userClient.getById(A)).thenReturn(Result.ok(target));
         when(blockMapper.countEitherDirection(B, A)).thenReturn(0L);
         when(followMapper.insert(any(UserFollow.class)))

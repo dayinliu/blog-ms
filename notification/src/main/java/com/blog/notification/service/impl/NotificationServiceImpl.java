@@ -18,6 +18,7 @@ import com.blog.notification.mapper.NotificationMapper;
 import com.blog.notification.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -55,6 +56,12 @@ public class NotificationServiceImpl implements NotificationService {
             "FOLLOW", List.of(Notification.TYPE_FOLLOW),
             "SYSTEM", List.of(Notification.TYPE_ARTICLE, Notification.TYPE_TAKEDOWN,
                     Notification.TYPE_REPORT_RESULT, Notification.TYPE_SYSTEM));
+
+    /** title 列宽（notification.title VARCHAR(255)），超长截断保留尾部省略号（P0-2）。 */
+    static final int MAX_TITLE_LENGTH = 255;
+    /** content 列宽（notification.content VARCHAR(1000)），超长安全截断。 */
+    static final int MAX_CONTENT_LENGTH = 1000;
+    private static final String ELLIPSIS = "…";
 
     private final NotificationMapper notificationMapper;
     private final ArticleInternalClient articleInternalClient;
@@ -189,8 +196,10 @@ public class NotificationServiceImpl implements NotificationService {
         String title = "你的文章《" + (event.getTitle() == null ? "" : event.getTitle()) + "》因违规被下架";
         String reason = event.getReason() == null || event.getReason().isBlank()
                 ? "内容违反社区规范" : event.getReason();
+        // P1-14：eventId 非空时按 (userId, eventId) 二级幂等——同一文章二次下架携带新 eventId
+        // 必写入新通知，同 eventId 消息重放仍幂等跳过；eventId 为空（旧消息）保留三元组兼容
         saveIfAbsent(event.getAuthorId(), Notification.TYPE_TAKEDOWN, Notification.REF_ARTICLE, event.getId(),
-                null, title, "下架原因：" + reason);
+                null, title, "下架原因：" + reason, event.getEventId());
     }
 
     // ---------- MQ：interaction.liked / interaction.favorited / interaction.followed ----------
@@ -315,14 +324,26 @@ public class NotificationServiceImpl implements NotificationService {
                 ? event.getArticleTitle() : "";
     }
 
+    /** 幂等写入（无事件标识，v2.0 兼容路径）：仅按三元组/四元组去重。 */
+    private void saveIfAbsent(Long userId, String type, String refType, Long refId,
+                              Long senderId, String title, String content) {
+        saveIfAbsent(userId, type, refType, refId, senderId, title, content, null);
+    }
+
     /**
      * 幂等写入：senderId 非空按 (userId, type, refId, senderId) 四元组去重
      * （用户 A 与用户 B 分别点赞同一篇文章互不影响），senderId 为 NULL 按
-     * (userId, type, refId) 三元组去重。
+     * (userId, type, refId) 三元组去重。有事件 ID 时仅按 (userId, eventId)
+     * 去重，允许同一文章多轮下架，唯一索引 uk_user_event 处理并发重放。
      */
     private void saveIfAbsent(Long userId, String type, String refType, Long refId,
-                              Long senderId, String title, String content) {
-        if (notificationMapper.selectByIdempotencyKey(userId, type, refId, senderId) != null) {
+                              Long senderId, String title, String content, String eventId) {
+        if (eventId != null && notificationMapper.selectByUserEvent(userId, eventId) != null) {
+            log.info("站内信事件已处理，幂等跳过 userId={} type={} refId={} eventId={}",
+                    userId, type, refId, eventId);
+            return;
+        }
+        if (eventId == null && notificationMapper.selectByIdempotencyKey(userId, type, refId, senderId) != null) {
             log.info("站内信已存在，幂等跳过 userId={} type={} refId={} senderId={}", userId, type, refId, senderId);
             return;
         }
@@ -330,14 +351,40 @@ public class NotificationServiceImpl implements NotificationService {
         notification.setUserId(userId);
         notification.setSenderId(senderId);
         notification.setType(type);
-        notification.setTitle(title);
-        notification.setContent(content);
+        notification.setTitle(safeTitle(title));
+        notification.setContent(safeContent(content));
         notification.setRefId(refId);
         notification.setRefType(refType);
+        notification.setEventId(eventId);
         notification.setIsRead(false);
-        notificationMapper.insert(notification);
-        log.info("站内信已写入 userId={} type={} refId={} senderId={} id={}",
-                userId, type, refId, senderId, notification.getId());
+        try {
+            notificationMapper.insert(notification);
+        } catch (DuplicateKeyException e) {
+            // uk_user_event 并发兜底：同 (userId, eventId) 已被抢先写入，视为幂等成功
+            log.info("站内信并发重复写入被唯一索引拦截，幂等跳过 userId={} eventId={}", userId, eventId);
+            return;
+        }
+        log.info("站内信已写入 userId={} type={} refId={} senderId={} eventId={} id={}",
+                userId, type, refId, senderId, eventId, notification.getId());
+    }
+
+    /** title 安全截断：≤255 字符，超长保留尾部省略号，总长仍 ≤255（P0-2）。 */
+    static String safeTitle(String title) {
+        if (title == null) {
+            return "";
+        }
+        if (title.codePointCount(0, title.length()) <= MAX_TITLE_LENGTH) {
+            return title;
+        }
+        return title.substring(0, title.offsetByCodePoints(0, MAX_TITLE_LENGTH - 1)) + ELLIPSIS;
+    }
+
+    /** content 安全截断：≤1000 字符（P0-2）。 */
+    static String safeContent(String content) {
+        if (content == null || content.codePointCount(0, content.length()) <= MAX_CONTENT_LENGTH) {
+            return content;
+        }
+        return content.substring(0, content.offsetByCodePoints(0, MAX_CONTENT_LENGTH));
     }
 
     private static NotificationDTO toDTO(Notification notification) {

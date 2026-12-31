@@ -50,6 +50,14 @@ public interface NotificationMapper extends BaseMapper<Notification> {
                                         @Param("refId") Long refId,
                                         @Param("senderId") Long senderId);
 
+    /**
+     * 二级幂等键查询（v2.1）：按 (userId, eventId) 查询事件是否已写入过通知，
+     * 供 article.takedown 消费在 eventId 非空时优先去重（同一文章多轮下架
+     * 各携带新 eventId，同 eventId 重放命中即跳过）。
+     */
+    @Select("SELECT * FROM notification WHERE user_id = #{userId} AND event_id = #{eventId} LIMIT 1")
+    Notification selectByUserEvent(@Param("userId") Long userId, @Param("eventId") String eventId);
+
     /** 单条已读：带 user_id 条件防止越权（权限校验在 service 层）。 */
     @Update("UPDATE notification SET is_read = 1 WHERE id = #{id} AND user_id = #{userId}")
     int markRead(@Param("id") Long id, @Param("userId") Long userId);

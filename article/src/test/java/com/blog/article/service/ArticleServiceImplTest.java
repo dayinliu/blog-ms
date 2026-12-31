@@ -1,5 +1,8 @@
 package com.blog.article.service;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.AbstractWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.blog.article.dto.ArticleAuthorAggregateRow;
 import com.blog.article.dto.ArticleSaveRequest;
 import com.blog.article.dto.ArticleStatusStatsRow;
@@ -8,6 +11,7 @@ import com.blog.article.entity.ArticleCategory;
 import com.blog.article.entity.ArticleTag;
 import com.blog.article.entity.ArticleTagRel;
 import com.blog.article.mapper.ArticleCategoryMapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.blog.article.mapper.ArticleMapper;
 import com.blog.article.mapper.ArticleTagMapper;
 import com.blog.article.mapper.ArticleTagRelMapper;
@@ -29,13 +33,17 @@ import com.blog.contract.dto.UserInfoDTO;
 import com.blog.contract.event.ArticleEvent;
 import com.blog.contract.feign.InteractionInternalClient;
 import com.blog.contract.feign.UserClient;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.LocalDateTime;
@@ -43,6 +51,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -89,8 +99,18 @@ class ArticleServiceImplTest {
 
     @org.mockito.Captor
     private ArgumentCaptor<Article> articleCaptor;
+    @Captor
+    private ArgumentCaptor<LambdaUpdateWrapper<Article>> updateWrapperCaptor;
 
     private ArticleServiceImpl service;
+
+    @BeforeAll
+    static void initMybatisPlusLambdaCache() {
+        // LambdaUpdateWrapper/LambdaQueryWrapper 解析 Article::getXxx 需要 TableInfo 列缓存（纯单测手工初始化）
+        MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        assistant.setCurrentNamespace("com.blog.article.mapper.ArticleMapper");
+        TableInfoHelper.initTableInfo(assistant, Article.class);
+    }
 
     @BeforeEach
     void setUp() {
@@ -364,6 +384,37 @@ class ArticleServiceImplTest {
         assertEquals("新标题", captor.getValue().getTitle());
     }
 
+    @Test
+    void autosave_publishedArticle_resetsReviewStatusToUnreviewed() {
+        // P1-6：已发布文章自动保存同样重置审核态，防违规内容借自动保存绕过复审
+        loginAsUser();
+        Article published = published(AUTHOR_ID);
+        published.setReviewStatus(Article.REVIEW_APPROVED);
+        when(articleMapper.selectById(1L)).thenReturn(published);
+        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        service.autosave(1L, autosaveRequest(null, null, "自动保存正文"));
+
+        verify(articleMapper).updateById(articleCaptor.capture());
+        assertEquals(Article.REVIEW_UNREVIEWED, articleCaptor.getValue().getReviewStatus());
+    }
+
+    @Test
+    void autosave_draftArticle_keepsReviewStatusUnchanged() {
+        loginAsUser();
+        when(articleMapper.selectById(1L)).thenReturn(draft(AUTHOR_ID));
+        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(categoryMapper.selectByIds(anyCollection())).thenReturn(List.of());
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        service.autosave(1L, autosaveRequest(null, null, "草稿继续写"));
+
+        verify(articleMapper).updateById(articleCaptor.capture());
+        // 草稿不受影响：本来就是 UNREVIEWED，且不因保存动作触发额外审核状态变化语义
+        assertEquals(Article.REVIEW_UNREVIEWED, articleCaptor.getValue().getReviewStatus());
+    }
+
     // ---------- ArticleEvent 组装 ----------
 
     @Test
@@ -424,8 +475,11 @@ class ArticleServiceImplTest {
     void update_sendsArticleUpdated_onlyWhenPublished() {
         loginAsUser();
         Article published = published(AUTHOR_ID);
-        when(articleMapper.selectById(1L)).thenReturn(published);
-        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        Article updatedCopy = published(AUTHOR_ID);
+        updatedCopy.setTitle("新标题");
+        // 第一次读取校验归属，update 后重读最新行（单测用两份快照模拟）
+        when(articleMapper.selectById(1L)).thenReturn(published, updatedCopy);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
         when(tagRelMapper.delete(any())).thenReturn(0);
         when(tagRelMapper.selectList(any())).thenReturn(List.of());
 
@@ -441,7 +495,7 @@ class ArticleServiceImplTest {
     void update_onDraft_sendsNoEvent() {
         loginAsUser();
         when(articleMapper.selectById(1L)).thenReturn(draft(AUTHOR_ID));
-        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
         when(tagRelMapper.delete(any())).thenReturn(1);
         when(tagMapper.selectOne(any())).thenReturn(tag(11L, "Java"));
         when(tagRelMapper.selectList(any())).thenReturn(List.of());
@@ -454,6 +508,210 @@ class ArticleServiceImplTest {
         verifyNoInteractions(eventPublisher);
     }
 
+    // ---------- P1-6 / P1-7：update 乐观锁条件更新、显式置空、重置审核态 ----------
+
+    @Test
+    void update_usesVersionOptimisticLock_andExplicitlyNullsNullableFields_withoutTouchingCounters() {
+        loginAsUser();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        when(tagRelMapper.delete(any())).thenReturn(0);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        ArticleSaveRequest request = request("新标题");
+        request.setSummary(null);       // 允许置空
+        request.setCoverUrl(null);      // 允许置空
+        request.setCategoryId(null);    // 允许置空
+        service.update(1L, request);
+
+        verify(articleMapper).update(org.mockito.ArgumentMatchers.isNull(), updateWrapperCaptor.capture());
+        LambdaUpdateWrapper<Article> wrapper = updateWrapperCaptor.getValue();
+
+        // WHERE 带 id + 乐观锁 version 条件，SET 显式 version+1
+        String where = wrapper.getSqlSegment();
+        assertTrue(where.contains("version"));
+        Map<String, Object> params = ((AbstractWrapper<Article, ?, ?>) wrapper).getParamNameValuePairs();
+        assertTrue(params.containsValue(0)); // eq(version, 0)
+        assertTrue(params.containsValue(1)); // set(version, 0+1)
+
+        String sqlSet = wrapper.getSqlSet();
+        assertTrue(sqlSet.contains("summary"));
+        assertTrue(sqlSet.contains("cover_url"));
+        assertTrue(sqlSet.contains("category_id"));
+        assertTrue(sqlSet.contains("version"));
+        // 显式 null 赋值（summary/cover_url/category_id 均可置空）
+        assertTrue(params.containsValue(null));
+        // 绝不覆盖并发计数列
+        assertFalse(sqlSet.contains("view_count"));
+        assertFalse(sqlSet.contains("like_count"));
+        assertFalse(sqlSet.contains("favorite_count"));
+        assertFalse(sqlSet.contains("comment_count"));
+    }
+
+    @Test
+    void update_publishedArticle_resetsReviewStatusToUnreviewed() {
+        // P1-6：已发布文章编辑后重置审核态，防违规内容绕过复审
+        loginAsUser();
+        Article published = published(AUTHOR_ID);
+        published.setReviewStatus(Article.REVIEW_APPROVED);
+        when(articleMapper.selectById(1L)).thenReturn(published);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        when(tagRelMapper.delete(any())).thenReturn(0);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        service.update(1L, request("改标题"));
+
+        verify(articleMapper).update(org.mockito.ArgumentMatchers.isNull(), updateWrapperCaptor.capture());
+        LambdaUpdateWrapper<Article> wrapper = updateWrapperCaptor.getValue();
+        assertTrue(wrapper.getSqlSet().contains("review_status"));
+        assertTrue(((AbstractWrapper<Article, ?, ?>) wrapper).getParamNameValuePairs()
+                .containsValue(Article.REVIEW_UNREVIEWED));
+        // 已发布编辑仍发 article.updated
+        verify(eventPublisher, times(1)).send(eq("article.updated"), any(ArticleEvent.class));
+    }
+
+    @Test
+    void update_concurrentModification_versionMismatch_throws40901() {
+        loginAsUser();
+        when(articleMapper.selectById(1L)).thenReturn(published(AUTHOR_ID));
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(0);
+
+        BizException ex = assertThrows(BizException.class, () -> service.update(1L, request("并发改")));
+        assertEquals(ErrorCode.CONFLICT, ex.getCode());
+        verifyNoInteractions(eventPublisher);
+    }
+
+    // ---------- P1-7：restore / approve(PENDING_REVIEW) 显式置空 takedown 字段 ----------
+
+    @Test
+    void restore_usesVersionOptimisticLockWrapper_withExplicitNullTakedownSets() {
+        Article takedown = takedownArticle(AUTHOR_ID);
+        when(articleMapper.selectById(1L)).thenReturn(takedown);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        service.restore(1L);
+
+        verify(articleMapper).update(org.mockito.ArgumentMatchers.isNull(), updateWrapperCaptor.capture());
+        LambdaUpdateWrapper<Article> wrapper = updateWrapperCaptor.getValue();
+        String sqlSet = wrapper.getSqlSet();
+        assertTrue(sqlSet.contains("takedown_reason"));
+        assertTrue(sqlSet.contains("takedown_at"));
+        assertTrue(sqlSet.contains("takedown_by"));
+        assertTrue(sqlSet.contains("status"));
+        assertTrue(sqlSet.contains("review_status"));
+        // MP 惰性求值：先渲染 WHERE 片段才会登记条件参数
+        String where = wrapper.getSqlSegment();
+        assertTrue(where.contains("version"));
+        Map<String, Object> params = ((AbstractWrapper<Article, ?, ?>) wrapper).getParamNameValuePairs();
+        assertTrue(params.containsValue(null)); // takedown_* 显式置空
+        assertTrue(params.containsValue(0));    // eq(version, 0)
+        assertTrue(params.containsValue(1));    // set(version, 1)
+        verify(articleMapper, never()).updateById(any(Article.class));
+    }
+
+    @Test
+    void approve_pendingReview_usesWrapperAndExplicitlyClearsTakedownFields() {
+        Article pending = draft(AUTHOR_ID);
+        pending.setStatus(Article.STATUS_PENDING_REVIEW);
+        pending.setTakedownReason("历史违规");
+        pending.setTakedownAt(UPDATED_AT);
+        pending.setTakedownBy(ADMIN_ID);
+        when(articleMapper.selectById(1L)).thenReturn(pending);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        ArticleDetailDTO detail = service.approve(1L);
+
+        assertEquals(Article.STATUS_PUBLISHED, detail.getStatus());
+        assertEquals(Article.REVIEW_APPROVED, detail.getReviewStatus());
+        assertNull(detail.getTakedownReason());
+        assertNull(detail.getTakedownAt());
+
+        verify(articleMapper).update(org.mockito.ArgumentMatchers.isNull(), updateWrapperCaptor.capture());
+        LambdaUpdateWrapper<Article> wrapper = updateWrapperCaptor.getValue();
+        String sqlSet = wrapper.getSqlSet();
+        assertTrue(sqlSet.contains("takedown_reason"));
+        assertTrue(sqlSet.contains("published_at"));
+        Map<String, Object> params = ((AbstractWrapper<Article, ?, ?>) wrapper).getParamNameValuePairs();
+        assertTrue(params.containsValue(null));
+        verify(articleMapper, never()).updateById(any(Article.class));
+        verify(eventPublisher, times(1)).send(eq("article.published"), any(ArticleEvent.class));
+    }
+
+    // ---------- P1-8：标签大小写去重与并发建标签冲突 ----------
+
+    @Test
+    void update_tagsDifferOnlyByCase_dedupedToOneTagKeepingFirstCasing() {
+        loginAsUser();
+        when(articleMapper.selectById(1L)).thenReturn(draft(AUTHOR_ID));
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        when(tagRelMapper.delete(any())).thenReturn(1);
+        when(tagMapper.selectOne(any())).thenReturn(tag(11L, "Java"));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        ArticleSaveRequest request = request("新标题");
+        request.setTags(List.of("Java", "java", "  JAVA  ", "Java"));
+
+        service.update(1L, request);
+
+        // ["Java","java","JAVA"] 大小写归一后仅一次 upsert，保留首次写法 Java
+        verify(tagMapper, times(1)).selectOne(any());
+        ArgumentCaptor<com.blog.article.entity.ArticleTagRel> relCaptor =
+                ArgumentCaptor.forClass(com.blog.article.entity.ArticleTagRel.class);
+        verify(tagRelMapper, times(1)).insert(relCaptor.capture());
+        assertEquals(11L, relCaptor.getValue().getTagId());
+    }
+
+    @Test
+    void update_upsertTagDuplicateKeyRace_fallsBackToExistingTagWithout500() {
+        loginAsUser();
+        when(articleMapper.selectById(1L)).thenReturn(draft(AUTHOR_ID));
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
+        // 并发场景：首次查询为空 → insert 撞唯一键 → 回查命中他人抢先写入的同名标签
+        when(tagMapper.selectOne(any())).thenReturn(null).thenReturn(tag(11L, "Spring"));
+        org.mockito.Mockito.doThrow(new DuplicateKeyException("uk_name"))
+                .when(tagMapper).insert(any(com.blog.article.entity.ArticleTag.class));
+        when(tagRelMapper.delete(any())).thenReturn(1);
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        ArticleSaveRequest request = request("新标题");
+        request.setTags(List.of("Spring"));
+
+        service.update(1L, request);
+
+        ArgumentCaptor<com.blog.article.entity.ArticleTagRel> relCaptor =
+                ArgumentCaptor.forClass(com.blog.article.entity.ArticleTagRel.class);
+        verify(tagRelMapper, times(1)).insert(relCaptor.capture());
+        assertEquals(11L, relCaptor.getValue().getTagId());
+    }
+
+    // ---------- P1-14：ArticleEvent 唯一 eventId ----------
+
+    @Test
+    void publish_eventCarriesUniqueEventId() {
+        Article first = draft(AUTHOR_ID);
+        Article second = draft(AUTHOR_ID);
+        when(articleMapper.selectById(1L)).thenReturn(first);
+        when(articleMapper.selectById(2L)).thenReturn(second);
+        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(categoryMapper.selectById(2L)).thenReturn(category(2L, "技术"));
+        when(categoryMapper.selectByIds(anyCollection())).thenReturn(List.of(category(2L, "技术")));
+        when(tagRelMapper.selectList(any())).thenReturn(List.of());
+
+        service.publish(1L);
+        service.publish(2L);
+
+        ArgumentCaptor<ArticleEvent> captor = ArgumentCaptor.forClass(ArticleEvent.class);
+        verify(eventPublisher, times(2)).send(eq("article.published"), captor.capture());
+        String firstId = captor.getAllValues().get(0).getEventId();
+        String secondId = captor.getAllValues().get(1).getEventId();
+        assertNotNull(firstId);
+        assertNotNull(secondId);
+        assertNotEquals(firstId, secondId);
+        assertEquals(36, firstId.length()); // UUID
+    }
+
     // ---------- 管理端动作 ----------
 
     @Test
@@ -461,7 +719,7 @@ class ArticleServiceImplTest {
         Article pending = draft(AUTHOR_ID);
         pending.setStatus(Article.STATUS_PENDING_REVIEW);
         when(articleMapper.selectById(1L)).thenReturn(pending);
-        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
         when(categoryMapper.selectByIds(anyCollection())).thenReturn(List.of());
         when(tagRelMapper.selectList(any())).thenReturn(List.of());
 
@@ -550,7 +808,7 @@ class ArticleServiceImplTest {
     void adminRestore_takedownToPublished_clearsTakedownFields_andSendsEvent() {
         Article takedown = takedownArticle(AUTHOR_ID);
         when(articleMapper.selectById(1L)).thenReturn(takedown);
-        when(articleMapper.updateById(any(Article.class))).thenReturn(1);
+        when(articleMapper.update(org.mockito.ArgumentMatchers.isNull(), any())).thenReturn(1);
         when(categoryMapper.selectByIds(anyCollection())).thenReturn(List.of());
         when(tagRelMapper.selectList(any())).thenReturn(List.of());
 

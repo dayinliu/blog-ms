@@ -6,6 +6,7 @@ import com.blog.common.core.PageResult;
 import com.blog.common.core.Roles;
 import com.blog.common.core.UserContext;
 import com.blog.contract.dto.MediaDTO;
+import com.blog.media.config.MediaBucketInitializer;
 import com.blog.media.config.MinioProperties;
 import com.blog.media.entity.Media;
 import com.blog.media.mapper.MediaMapper;
@@ -25,7 +26,11 @@ import org.springframework.web.multipart.MultipartFile;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.zip.CRC32;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -34,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -44,7 +50,7 @@ import static org.mockito.Mockito.when;
  * 上传开放登录用户（匿名 40101）、白名单（后缀/Content-Type）与 5MB 超限校验 40001、
  * 正常上传对象写入与落库（记录 uploaderId）、我的媒体分页（40101）、
  * 全站列表仅 ADMIN（40301）、删除归属校验（本人/ADMIN 通过，他人 40301，缺失 40401）、
- * MinIO 故障 50001 降级。
+ * MinIO 故障 50001 降级、P1-15 伪造 WebP 头/超像素预算载荷在整图解码前拒绝。
  */
 @ExtendWith(MockitoExtension.class)
 class MediaServiceImplTest {
@@ -55,6 +61,8 @@ class MediaServiceImplTest {
     private MediaMapper mediaMapper;
     @Mock
     private MinioClient minioClient;
+    @Mock
+    private MediaBucketInitializer bucketInitializer;
 
     private MediaServiceImpl service;
     private MinioProperties properties;
@@ -65,7 +73,8 @@ class MediaServiceImplTest {
         properties.setEndpoint("http://127.0.0.1:9000");
         properties.setBucket("blog-media");
         properties.setPublicUrl("http://cdn.test/blog-media");
-        service = new MediaServiceImpl(mediaMapper, minioClient, properties);
+        service = new MediaServiceImpl(mediaMapper, minioClient, properties, bucketInitializer);
+        lenient().when(bucketInitializer.ensurePublicBucketReady()).thenReturn(true);
         UserContext.set(new UserContext.UserPrincipal(9L, "admin", Roles.ADMIN));
     }
 
@@ -141,9 +150,13 @@ class MediaServiceImplTest {
 
     private static final byte[] JPEG_MAGIC = encodeImage("jpg");
     private static final byte[] PNG_MAGIC = encodeImage("png");
+    /** 伪造 16 字节 WebP 头（P1-15：必须被拒）。 */
     private static final byte[] WEBP_MAGIC = new byte[]{
             'R', 'I', 'F', 'F', 12, 0, 0, 0, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '
     };
+    /** 真实可解码 1x1 VP8 有损 WebP（44 字节）。 */
+    private static final byte[] REAL_WEBP = java.util.Base64.getDecoder()
+            .decode("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAwA0JaQAA3AA/vuUAAA=");
 
     private static byte[] encodeImage(String format) {
         try {
@@ -156,6 +169,30 @@ class MediaServiceImplTest {
         }
     }
 
+    /**
+     * 构造 IHDR 声明 20000×20000（超单边 16384 上限）的截断 PNG：
+     * P1-15 要求在整图解码前即按尺寸预算拒绝，防解压炸弹 OOM。
+     */
+    private static byte[] oversizedPngHeader() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(new byte[]{(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A});
+        ByteBuffer len = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
+        len.putInt(13);
+        out.writeBytes(len.array());
+        out.writeBytes("IHDR".getBytes(StandardCharsets.US_ASCII));
+        ByteBuffer data = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN);
+        data.putInt(20000).putInt(20000);
+        data.put((byte) 8).put((byte) 6).put((byte) 0).put((byte) 0).put((byte) 0);
+        out.writeBytes(data.array());
+        CRC32 crc = new CRC32();
+        crc.update("IHDR".getBytes(StandardCharsets.US_ASCII));
+        crc.update(data.array());
+        ByteBuffer crcBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
+        crcBuf.putInt((int) crc.getValue());
+        out.writeBytes(crcBuf.array());
+        return out.toByteArray();
+    }
+
     // ---------- 正常上传 ----------
 
     @Test
@@ -166,6 +203,44 @@ class MediaServiceImplTest {
 
         assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
         verifyNoInteractions(minioClient, mediaMapper);
+    }
+
+    /** P1-15：伪造 16 字节 WebP 头必须被拒（历史魔数-only 校验会放行）。 */
+    @Test
+    void upload_rejectsFakeWebpHeaderOnly_with40001() {
+        MultipartFile file = new MockMultipartFile("file", "fake.webp", "image/webp", WEBP_MAGIC);
+
+        BizException ex = assertThrows(BizException.class, () -> service.upload(file));
+
+        assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+        verifyNoInteractions(minioClient, mediaMapper);
+    }
+
+    /** P1-15：超像素上限（单边 20000 > 16384）图片在整图解码前被拒，防解压炸弹 OOM。 */
+    @Test
+    void upload_rejectsOverPixelBudgetImage_beforeFullDecode_with40001() {
+        MultipartFile file = new MockMultipartFile("file", "bomb.png", "image/png", oversizedPngHeader());
+
+        BizException ex = assertThrows(BizException.class, () -> service.upload(file));
+
+        assertEquals(ErrorCode.BAD_REQUEST, ex.getCode());
+        verifyNoInteractions(minioClient, mediaMapper);
+    }
+
+    /** P1-15：真实可解码 WebP 公开上传正常通过（与私信路径同一条安全校验链）。 */
+    @Test
+    void upload_acceptsRealDecodableWebp() throws Exception {
+        MultipartFile file = new MockMultipartFile("file", "pic.webp", "image/webp", REAL_WEBP);
+        when(mediaMapper.insert(any(Media.class))).thenAnswer(inv -> {
+            inv.getArgument(0, Media.class).setId(3L);
+            return 1;
+        });
+        when(mediaMapper.selectById(3L)).thenReturn(saved(3L, "2026/12/webp.webp"));
+
+        MediaDTO dto = service.upload(file);
+
+        assertEquals(3L, dto.getId());
+        verify(minioClient).putObject(any(PutObjectArgs.class));
     }
 
     @Test
@@ -246,7 +321,8 @@ class MediaServiceImplTest {
     @Test
     void upload_publicUrlBlank_fallsBackToEndpointPlusBucket() throws Exception {
         properties.setPublicUrl("");
-        MultipartFile file = new MockMultipartFile("file", "a.webp", "image/webp", WEBP_MAGIC);
+        // P1-15 后公开上传同样走 WebP 真实解码校验 → 使用真实可解码 1x1 WebP
+        MultipartFile file = new MockMultipartFile("file", "a.webp", "image/webp", REAL_WEBP);
         // insert 未回填 id → 不再 re-select，DTO 由瞬时实体组装
         when(mediaMapper.insert(any(Media.class))).thenReturn(1);
 
